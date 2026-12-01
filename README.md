@@ -194,16 +194,16 @@ Claude Code upgrade command.
 
 ## Current release
 
-Version **0.4.3** cuts repeated work and tightens worker environments:
-- a recovery starts from the change verification rejected, and sees why the
-  check failed, instead of redoing the work;
-- projects can declare a build step that Amadeus runs before verification;
-- pausing cancels a step that has not called a model yet, and progress
-  updates in the chat are much smaller;
-- Codex and Cursor workers get an allowlisted environment, like Claude.
+Version **0.4.4** brings macOS and Linux support and a gated local-model route:
+- Amadeus starts, isolates and verifies workers on macOS and Linux, not only
+  Windows;
+- a local model on your own computer can take routine work once you approve
+  it, it passes a qualification and the pilot gate is open (off on the stable
+  channel);
+- the code a local model writes while qualifying is checked inside a fence.
 
-Full notes: [docs/RELEASE_NOTES_0.4.3.md](docs/RELEASE_NOTES_0.4.3.md).
-Previous release: [docs/RELEASE_NOTES_0.4.2.md](docs/RELEASE_NOTES_0.4.2.md).
+Full notes: [docs/RELEASE_NOTES_0.4.4.md](docs/RELEASE_NOTES_0.4.4.md).
+Previous release: [docs/RELEASE_NOTES_0.4.3.md](docs/RELEASE_NOTES_0.4.3.md).
 
 ## License
 
