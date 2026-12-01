@@ -10,6 +10,12 @@ export type IsolationSecurityStateBinding = {
   securityBoundaryPaths: string[];
   mutableBoundaryRoots: string[];
   hostSecurityStateFingerprint: string;
+  /**
+   * What the fingerprint was computed from. Absent means the Windows ACL probe.
+   * "posix-ownership-and-mode" is the lighter macOS/Linux binding: it sees a
+   * change of owner, group or permission bits, not the sandbox's own state.
+   */
+  securityStateBasis?: "posix-ownership-and-mode";
 };
 
 function sha256File(path: string): string {
@@ -74,6 +80,10 @@ export function isolationSecurityStateBinding(
  * permission bits and file type (the sandbox itself is Codex's Seatbelt or
  * Landlock policy, checked separately by the acceptance probes). The code that
  * computes it is this module, so its hash is the probe hash.
+ *
+ * This is a lighter check than the Windows ACL probe and must not be read as
+ * the same guarantee: it does not inspect access-control lists or the sandbox
+ * itself. The binding says so in securityStateBasis.
  */
 function posixSecurityStateBinding(adapter: string, boundaryPaths: string[], mutableBoundaryRoots: string[]): IsolationSecurityStateBinding {
   const paths = [...new Set(boundaryPaths.map((path) => resolve(path)))].sort((a, b) => a.localeCompare(b));
@@ -92,5 +102,6 @@ function posixSecurityStateBinding(adapter: string, boundaryPaths: string[], mut
     securityBoundaryPaths: paths,
     mutableBoundaryRoots: mutableRoots,
     hostSecurityStateFingerprint: createHash("sha256").update(JSON.stringify(state)).digest("hex").toUpperCase(),
+    securityStateBasis: "posix-ownership-and-mode",
   };
 }

@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, win32 } from "node:path";
+import { join, resolve, win32 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -50,7 +50,8 @@ test("buildSandboxPipeCheck anchors the runner inside the worker workspace", () 
 test("buildSandboxPipeCheck pipes the runner to Node through /bin/sh on macOS and Linux", () => {
   const check = buildSandboxPipeCheck("scripts/run-branding-tests-sandbox.mjs", "/usr/local/bin/node", "/work/space", "darwin");
   assert.equal(check.executable, "/bin/sh");
-  assert.deepEqual(check.args.slice(-3), ["/work/space", "scripts/run-branding-tests-sandbox.mjs", "/usr/local/bin/node"]);
+  // Windows resolves the example workspace onto a drive; the runner and Node arguments are the same everywhere.
+  assert.deepEqual(check.args.slice(-3), [resolve("/work/space"), "scripts/run-branding-tests-sandbox.mjs", "/usr/local/bin/node"]);
   assert.match(check.args[1], /--input-type=module/);
   assert.equal(check.command, "node run scripts/run-branding-tests-sandbox.mjs");
 });

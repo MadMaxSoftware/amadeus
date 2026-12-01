@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { terminateWorkerTree, WORKER_PROCESS_GROUP } from '../src/worker-process.ts';
 import { npmCliPath } from '../src/verification-checks.mjs';
 import { findCodexOnPath } from '../src/portable-runtime.ts';
@@ -22,10 +22,12 @@ test('stopping a worker on macOS or Linux also stops the processes it started', 
 });
 
 test('npm is found beside node.exe on Windows and in ../lib/node_modules on macOS and Linux', () => {
+  // Compare with forward slashes so the same example paths hold on Windows.
+  const slashed = (path) => path.replaceAll('\\', '/');
   const unix = '/opt/node/lib/node_modules/npm/bin/npm-cli.js';
-  assert.equal(npmCliPath('/opt/node/bin/node', (path) => path === unix), unix);
-  const beside = join('/opt/node/bin', 'node_modules', 'npm', 'bin', 'npm-cli.js');
-  assert.equal(npmCliPath('/opt/node/bin/node', (path) => path === beside), beside);
+  assert.equal(slashed(npmCliPath('/opt/node/bin/node', (path) => slashed(path) === unix)), unix);
+  const beside = posix.join('/opt/node/bin', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+  assert.equal(slashed(npmCliPath('/opt/node/bin/node', (path) => slashed(path) === beside)), beside);
 });
 
 test('Codex is found on PATH through its symlink, next to its code-mode host', { skip: process.platform === 'win32' && 'where.exe covers Windows' }, () => {
@@ -41,7 +43,7 @@ test('Codex is found on PATH through its symlink, next to its code-mode host', {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('the macOS/Linux security-state binding changes when a boundary folder\'s permissions change', () => {
+test('the macOS/Linux security-state binding changes when a boundary folder\'s permissions change', { skip: process.platform === 'win32' && 'chmod does not change permission bits on Windows' }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'amadeus-posix-binding-'));
   try {
     const first = isolationSecurityStateBinding(null, 'codex', dir, [dir], [dir], 'darwin');
