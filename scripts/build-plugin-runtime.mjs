@@ -7,7 +7,10 @@ const target = join(root, 'plugins/amadeus/runtime');
 const check = process.argv.includes('--check');
 const files = ['package.json', ...['src', 'config-templates'].flatMap(dir =>
   readdirSync(join(root, dir), { recursive: true, withFileTypes: true })
-    .filter(e => e.isFile()).map(e => join(e.parentPath, e.name).slice(root.length + 1)))];
+    .filter(e => e.isFile()).map(e => join(e.parentPath, e.name).slice(root.length + 1))
+    // Folder listings come back in a different order on each operating system; sort so the
+    // manifest is identical wherever the package is built (upper-cased, as Windows lists them).
+    .sort((a, b) => { const x = a.toUpperCase(), y = b.toUpperCase(); return x < y ? -1 : x > y ? 1 : a < b ? -1 : a > b ? 1 : 0; }))];
 const manifest = {};
 for (const file of files) {
   const content = readFileSync(join(root, file), 'utf8').replaceAll('\r\n', '\n').trimEnd() + '\n';
