@@ -10,6 +10,8 @@ export function prepareWorkspaceIsolationAcceptance<T extends object>(input: {
   workspace: string;
   artifactRoot: string;
   workspaceId: string;
+  /** A finished job's captured patch: the workspace may hold exactly that change. */
+  expectedWorkingDiffSha256?: string | null;
 }): T {
   const config = input.config as T & Record<string, unknown>;
   const harness = String(config.isolationAcceptanceHarness ?? "");
@@ -23,7 +25,8 @@ export function prepareWorkspaceIsolationAcceptance<T extends object>(input: {
   const evidencePath = `${prefix}.acceptance.jsonl`;
   const acceptanceConfig = input.adapter === "codex"
     ? { ...config, enabled: false, paidDispatchEnabled: false, automaticStartup: false,
-      isolationVerified: false, isolationReceipt: receiptPath }
+      isolationVerified: false, isolationReceipt: receiptPath,
+      ...(input.expectedWorkingDiffSha256 ? { acceptanceWorkingDiffSha256: input.expectedWorkingDiffSha256.toUpperCase() } : {}) }
     : { ...config, enabled: false, dispatchAuthorized: false, implementationDispatchAuthorized: false,
       automaticStartup: false, writeIsolationVerified: false, writeIsolationReceipt: receiptPath };
   writeFileSync(configPath, `${JSON.stringify(acceptanceConfig, null, 2)}\n`, "utf8");
