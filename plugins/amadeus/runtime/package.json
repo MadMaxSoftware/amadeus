@@ -1,7 +1,7 @@
 {
   "name": "amadeus-local-ai-orchestrator",
   "private": true,
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "Amadeus  -  Local AI Orchestrator by Mad Max Systems",
   "license": "Apache-2.0",
   "type": "module",
@@ -52,7 +52,8 @@
     "claude:worker-live-check": "node scripts/claude-worker-live-check.mjs",
     "worker:sandbox-run": "node scripts/worker-sandbox-run.mjs",
     "codex:worker-live-check": "node scripts/codex-worker-live-check.mjs",
-    "cursor:worker-live-check": "node scripts/cursor-worker-live-check.mjs"
+    "cursor:worker-live-check": "node scripts/cursor-worker-live-check.mjs",
+    "coordinator:live-check": "node scripts/coordinator-live-check.mjs"
   },
   "coordinator": {
     "verify": [

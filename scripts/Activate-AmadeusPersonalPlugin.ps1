@@ -8,7 +8,7 @@
 param(
   [string]$RepoRoot = "",
   [string]$PluginSource = "",
-  [string]$Version = "0.4.4",
+  [string]$Version = "0.4.5",
   [string]$CodexHome = "",
   [string]$AgentsHome = "",
   [switch]$SimulateOnly

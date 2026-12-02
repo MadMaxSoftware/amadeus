@@ -194,16 +194,17 @@ Claude Code upgrade command.
 
 ## Current release
 
-Version **0.4.4** brings macOS and Linux support and a gated local-model route:
-- Amadeus starts, isolates and verifies workers on macOS and Linux, not only
-  Windows;
-- a local model on your own computer can take routine work once you approve
-  it, it passes a qualification and the pilot gate is open (off on the stable
-  channel);
-- the code a local model writes while qualifying is checked inside a fence.
+Version **0.4.5** runs every worker under one default-deny sandbox:
+- a worker can read only its own copy of the project, its provider's program
+  and sign-in file, and the tools its job needs; everything else is denied,
+  whatever it is called;
+- the isolation check now proves that whatever exists around the worker is
+  unreadable, instead of checking a fixed list of folders;
+- Cursor is found from its own command line, and is refused with a plain
+  reason when its sign-in cannot be reached inside the sandbox.
 
-Full notes: [docs/RELEASE_NOTES_0.4.4.md](docs/RELEASE_NOTES_0.4.4.md).
-Previous release: [docs/RELEASE_NOTES_0.4.3.md](docs/RELEASE_NOTES_0.4.3.md).
+Full notes: [docs/RELEASE_NOTES_0.4.5.md](docs/RELEASE_NOTES_0.4.5.md).
+Previous release: [docs/RELEASE_NOTES_0.4.4.md](docs/RELEASE_NOTES_0.4.4.md).
 
 ## License
 

@@ -1,5 +1,5 @@
 {
-  "package.json": "88be99b41c0b80f89cda73e7ebbcd1320e2b12c6ddbb9b2acdb5978670c1d133",
+  "package.json": "bc07742314e89c7c7bf12f7018d094db49f856ddb7ec0f15274c02778960bdb6",
   "src/backup-policy.ts": "93f0b100de7cd2019dff9d84170490f537351cc3460bcf7f2c16503cba248a36",
   "src/claude-adapter.ts": "7b02cb270dd543738ac39e20d537dbb7b84510924504b218a346d0037eaebcde",
   "src/claude-path-verifier-shim.cjs": "70b6f5dcc7b2a3e32d40c529cc9dcae7bdb6c3cf1009eb0c715043e8e37ab771",
