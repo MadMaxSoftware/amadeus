@@ -194,16 +194,21 @@ Claude Code upgrade command.
 
 ## Current release
 
-Version **0.4.7** keeps finished jobs clean and inside their limits:
-- test-runner and tool output a worker leaves behind is removed before the
-  finished job is checked, so it never fails the check or enters the patch;
-- the check after a Cursor or Claude job accepts exactly that job's change and
-  nothing else, with every isolation probe still run;
-- a change that touches files outside the goal's stated limits ("Only files
-  under ...") is held before it is checked or applied, naming those files.
+Version **0.4.8** spends a stronger model only when the work needs it:
+- every failed attempt is classified; only a model-quality failure raises the
+  tier, and only for one step. Outages move to another provider at the same
+  tier, and setup, sign-in and sandbox problems retry the cheapest route;
+- before spending, stale saved paths are repaired and each provider's sign-in
+  is checked with its own status command;
+- a verified change that reaches outside the goal's write limits is kept and
+  held for one approval (`apply_held_patch`), with no new model run, and limits
+  are read without sentence punctuation;
+- queued goals start on their own, "complete" must account for the last
+  recorded gap, status replies are much smaller, and lifecycle status shows
+  which installed copy is behind.
 
-Full notes: [docs/RELEASE_NOTES_0.4.7.md](docs/RELEASE_NOTES_0.4.7.md).
-Previous release: [docs/RELEASE_NOTES_0.4.6.md](docs/RELEASE_NOTES_0.4.6.md).
+Full notes: [docs/RELEASE_NOTES_0.4.8.md](docs/RELEASE_NOTES_0.4.8.md).
+Previous release: [docs/RELEASE_NOTES_0.4.7.md](docs/RELEASE_NOTES_0.4.7.md).
 
 ## License
 
