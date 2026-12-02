@@ -175,7 +175,7 @@ export class CursorWorkerDriver implements WorkerDriver {
     config = { ...config, runtimeConfigurationRoot: prepareWorkspaceRuntimeRoot(workspace) };
     // Cursor must be signed in from inside the sandbox; otherwise it cannot run isolated and is refused.
     const signInCheck = join(config.runtimeConfigurationRoot, `${workspaceId}.sign-in-check`);
-    const signedIn = cursorSignedInInSandbox(config, workspace, signInCheck);
+    const signedIn = await cursorSignedInInSandbox(config, workspace, signInCheck);
     rmSync(signInCheck, { recursive: true, force: true });
     recordCursorSandboxSignIn(dirname(resolve(this.paths.artifactRoot)), basename(dirname(config.executable)), signedIn);
     if (!signedIn) throw new DefiniteWorkerFailure(CURSOR_SANDBOX_SIGN_IN_REASON);

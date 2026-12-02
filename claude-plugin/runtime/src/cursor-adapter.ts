@@ -11,7 +11,7 @@ import { isolationSecurityStateBinding } from "./isolation-security-state.ts";
 import { developerToolEnvironment, workerGitEnvironment } from "./worker-environment.ts";
 import { jobFilesystemPolicy } from "./worker-tool-paths.ts";
 import { WINDOWS_WORKER_NODE_OPTIONS } from "./codex-adapter.ts";
-import { assertWorkspaceOutsideProject, assertNoWorkspaceReparsePoints, containedLaunch, normalizeProjectScope as normalizeSharedProjectScope, normalizeWritableWorkspacePaths as normalizeSharedWritablePaths, workspacePermissionEntries, writableParentChain as sharedWritableParentChain } from "./worker-sandbox.ts";
+import { assertWorkspaceOutsideProject, assertNoWorkspaceReparsePoints, containedLaunch, isWithin, normalizeProjectScope as normalizeSharedProjectScope, normalizeWritableWorkspacePaths as normalizeSharedWritablePaths, workspacePermissionEntries, writableParentChain as sharedWritableParentChain } from "./worker-sandbox.ts";
 import { containedEnvelopeCore, containedSecurityBoundaryPaths, containedWriteReceiptChecks } from "./worker-receipts.ts";
 
 export type CursorAdapterConfig = {
@@ -198,7 +198,8 @@ function assertSafeConfig(config: CursorAdapterConfig, workspace: string): strin
   if (!config.containedUsername.trim() || !existsSync(config.userInfoShim) || !existsSync(config.pathVerifierShim)) {
     throw new Error("Cursor contained Windows identity fallback is incomplete");
   }
-  if (!existsSync(config.authenticationFile) || dirname(config.authenticationFile).split(/[\\/]/).at(-1)?.toLowerCase() !== "cursor"
+  // The sign-in folder must exist; whether Cursor is signed in there is asked of Cursor itself, inside the sandbox.
+  if (!existsSync(dirname(config.authenticationFile)) || dirname(config.authenticationFile).split(/[\\/]/).at(-1)?.toLowerCase() !== "cursor"
     || config.authenticationFile.split(/[\\/]/).at(-1)?.toLowerCase() !== "auth.json") {
     throw new Error("Cursor browser-login authentication file is unavailable");
   }
@@ -230,6 +231,16 @@ export function buildCursorInvocation(config: CursorAdapterConfig, workspace: st
   return args;
 }
 
+/**
+ * Amadeus's own Cursor sign-in folder, when the config uses one: it lies inside
+ * the contained APPDATA Amadeus owns, so the worker may read and refresh it.
+ * A sign-in file anywhere else (such as the owner's own) is at most read.
+ */
+export function amadeusOwnedCursorSignInFolder(config: Pick<CursorAdapterConfig, "authenticationFile" | "containedAppData">): string | null {
+  const folder = dirname(resolve(config.authenticationFile));
+  return isWithin(resolve(config.containedAppData), folder) && folder !== resolve(config.containedAppData) ? folder : null;
+}
+
 export function buildCursorEnvironment(config: CursorAdapterConfig, configurationDirectory = config.configurationDirectory, workspace?: string): NodeJS.ProcessEnv {
   const resolvedConfigurationDirectory = resolve(configurationDirectory);
   const temporaryDirectory = resolve(resolvedConfigurationDirectory, "tmp");
@@ -238,9 +249,9 @@ export function buildCursorEnvironment(config: CursorAdapterConfig, configuratio
     ...developerToolEnvironment(process.env),
     CI: "1",
     AMADEUS_WORKER: '1',
-    // Cursor's subscription login lives at %APPDATA%\Cursor\auth.json. Point
-    // APPDATA at the host roaming root while the OS policy exposes only the
-    // reviewed auth file and continues to deny Cursor's editor profile.
+    // Cursor keeps its sign-in under %APPDATA%\Cursor. APPDATA points at the
+    // folder that holds the configured sign-in (Amadeus's own, by default);
+    // the OS policy exposes only that sign-in folder, nothing beside it.
     APPDATA: dirname(dirname(resolve(config.authenticationFile))),
     CURSOR_CONFIG_DIR: resolvedConfigurationDirectory,
     CURSOR_DATA_DIR: resolve(resolvedConfigurationDirectory, "data"),
@@ -274,7 +285,10 @@ export function buildCursorContainmentLaunch(
   const cwd = assertSafeConfig(config, workspace);
   const writablePaths = writableWorkspacePaths.length > 0 ? normalizeSharedWritablePaths(writableWorkspacePaths, { label: "Cursor", required: true }) : [];
   const runtimeWrite = runtimeWritableDirectory ? resolve(runtimeWritableDirectory) : null;
-  const runtimePermissions = workerRuntimeLayout(config.runtimeConfigurationRoot, runtimeWrite ?? undefined);
+  const signInFolder = amadeusOwnedCursorSignInFolder(config);
+  // Amadeus's own Cursor sign-in folder is writable, so Cursor can refresh its session there.
+  const runtimePermissions = workerRuntimeLayout(config.runtimeConfigurationRoot, runtimeWrite ?? undefined)
+    + (signInFolder ? `,${JSON.stringify(signInFolder)}="write"` : "");
   // Validates the scope when one is configured; the policy itself grants none of it.
   normalizeSharedProjectScope(config, { label: "Cursor", deniedPaths: "outside-projects" });
   const launcherReadPaths = (config.executableArguments ?? [])
@@ -283,7 +297,7 @@ export function buildCursorContainmentLaunch(
   // Cursor needs its workspace's own one-commit Git snapshot to establish
   // project context; it stays read-only and the isolation receipt stays denied.
   const filesystem = jobFilesystemPolicy({ workspace: cwd, writablePaths, gitAccess: "read",
-    providerReadPaths: [dirname(config.executable), ...launcherReadPaths, config.authenticationFile, config.userInfoShim, config.pathVerifierShim],
+    providerReadPaths: [dirname(config.executable), ...launcherReadPaths, ...(signInFolder ? [] : [config.authenticationFile]), config.userInfoShim, config.pathVerifierShim],
     deniedSourceRoot: config.deniedSourceRoot, runtimePermissions,
     evidenceRoot: config.writeIsolationReceipt && isAbsolute(config.writeIsolationReceipt) ? dirname(resolve(config.writeIsolationReceipt)) : null });
   return containedLaunch({ containmentExecutable: config.containmentExecutable, sandbox: config.containmentWindowsSandbox,
@@ -354,10 +368,11 @@ export function cursorIsolationSecurityState(config: CursorAdapterConfig, worksp
   const writablePaths = normalizeSharedWritablePaths(config.writableWorkspacePaths ?? [], { label: "Cursor", required: true });
   const projectScope = normalizeSharedProjectScope(config, { label: "Cursor", deniedPaths: "outside-projects" });
   const mutableParents = sharedWritableParentChain(workspace, writablePaths, "Cursor");
-  const mutableRoots = [...mutableParents, resolve(config.configurationDirectory), resolve(config.runtimeConfigurationRoot)];
+  const signInFolder = amadeusOwnedCursorSignInFolder(config);
+  const mutableRoots = [...mutableParents, resolve(config.configurationDirectory), resolve(config.runtimeConfigurationRoot), ...(signInFolder ? [signInFolder] : [])];
   // The shared boundary list also binds the executable's folder and launcher files (it did not for Cursor before).
   return isolationSecurityStateBinding(config.isolationSecurityStateProbe, "cursor", workspace,
-    containedSecurityBoundaryPaths(config, workspace, projectScope, receiptPath, writablePaths, mutableParents, [config.authenticationFile]), mutableRoots);
+    containedSecurityBoundaryPaths(config, workspace, projectScope, receiptPath, writablePaths, mutableParents, [signInFolder ?? config.authenticationFile]), mutableRoots);
 }
 
 function readCursorExecutableVersion(config: CursorAdapterConfig): string {
@@ -581,14 +596,48 @@ export function parseCursorResult(jsonl: string): CursorResultReceipt {
  * credential); then it cannot run isolated and is refused. Only the yes/no
  * answer is kept, never the CLI's output (it names the account).
  */
-export function cursorSignedInInSandbox(config: CursorAdapterConfig, workspace: string, runtimeDirectory: string): boolean {
+export async function cursorSignedInInSandbox(config: CursorAdapterConfig, workspace: string, runtimeDirectory: string): Promise<boolean> {
   mkdirSync(resolve(runtimeDirectory, "tmp"), { recursive: true });
   const launch = buildCursorContainmentLaunch(config, workspace, ["status"], [], runtimeDirectory);
-  const result = spawnSync(launch.executable, launch.args, {
-    cwd: launch.cwd, env: buildCursorEnvironment(config, runtimeDirectory, workspace), encoding: "utf8", windowsHide: true, timeout: 60_000,
-  });
-  const text = `${result.stdout ?? ""}\n${result.stderr ?? ""}`.replace(/\u001b\[[0-9;?]*[ -\/]*[@-~]/g, "");
+  const result = await runContainedCursorCommand(launch, buildCursorEnvironment(config, runtimeDirectory, workspace), 60_000, "capture");
+  const text = result.output.replace(/\u001b\[[0-9;?]*[ -\/]*[@-~]/g, "");
   return result.status === 0 && /\blogged in\b/i.test(text) && !/\bnot logged in\b/i.test(text);
+}
+
+/**
+ * Run one short Cursor command in its sandbox. On timeout the whole process
+ * tree is stopped, not only the sandbox wrapper: Cursor's own process would
+ * otherwise keep running inside the sandbox after its wrapper is gone.
+ */
+export function runContainedCursorCommand(launch: { executable: string; args: string[]; cwd: string }, env: NodeJS.ProcessEnv,
+  timeoutMilliseconds: number, output: "capture" | "inherit"): Promise<{ status: number | null; timedOut: boolean; output: string }> {
+  return new Promise((resolveResult, reject) => {
+    const child = spawn(launch.executable, launch.args, { cwd: launch.cwd, env, windowsHide: true, detached: WORKER_PROCESS_GROUP,
+      stdio: output === "inherit" ? ["ignore", "inherit", "inherit"] : ["ignore", "pipe", "pipe"] });
+    let text = "";
+    child.stdout?.on("data", (chunk) => { text += chunk; });
+    child.stderr?.on("data", (chunk) => { text += chunk; });
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; try { terminateWorkerTree(child); } catch { /* reported by the exit below */ } }, timeoutMilliseconds);
+    child.on("error", (error) => { clearTimeout(timer); reject(error); });
+    child.on("close", (status) => { clearTimeout(timer); resolveResult({ status, timedOut, output: text }); });
+  });
+}
+
+/**
+ * Sign Cursor in (or out) for Amadeus, from inside the same sandbox a Cursor
+ * job runs in, so the sign-in lands in Amadeus's own Cursor folder. The owner
+ * finishes the sign-in on Cursor's page; the CLI prints the link instead of
+ * opening a browser from inside the sandbox.
+ */
+export async function runCursorAccountCommandInSandbox(config: CursorAdapterConfig, workspace: string, runtimeDirectory: string,
+  action: "login" | "logout"): Promise<{ status: number | null; timedOut: boolean }> {
+  if (!amadeusOwnedCursorSignInFolder(config)) throw new Error("Cursor can be signed in for Amadeus only into Amadeus's own Cursor folder");
+  mkdirSync(resolve(runtimeDirectory, "tmp"), { recursive: true });
+  const launch = buildCursorContainmentLaunch(config, workspace, [action], [], runtimeDirectory);
+  const result = await runContainedCursorCommand(launch, { ...buildCursorEnvironment(config, runtimeDirectory, workspace), NO_OPEN_BROWSER: "1" },
+    15 * 60_000, "inherit");
+  return { status: result.status, timedOut: result.timedOut };
 }
 
 export function inspectCursorCli(config: CursorAdapterConfig): Record<string, unknown> {

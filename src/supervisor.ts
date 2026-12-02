@@ -21,7 +21,7 @@ import { LEGACY_DEFAULT_CODEX_MODEL, readModelCatalog } from "./model-catalog.ts
 import { inspectCursorCli } from "./cursor-adapter.ts";
 import { inspectClaudeCli } from "./claude-adapter.ts";
 import { findClaudeExecutable, findGrokExecutable, grokSignedIn } from "./portable-runtime.ts";
-import { checkCursorSandboxSignIn, cursorSandboxSignInKnown, cursorSandboxSignInRefusal, detectCursor } from "./cursor-detection.ts";
+import { CURSOR_SANDBOX_SIGN_IN_REASON, checkCursorSandboxSignIn, cursorSandboxSignInConfirmed, cursorSandboxSignInKnown, detectCursor } from "./cursor-detection.ts";
 import { isSubscriptionModelProvider, providerAllowed, workerProvider, type SubscriptionModelProvider } from "./worker-providers.ts";
 import { resolveCodexExecutable } from "./codex-adapter.ts";
 import { commitVerifiedMilestone } from "./milestone-git.ts";
@@ -373,19 +373,21 @@ function main(): Promise<void> {
               const portableClaude = worker.developmentMode === true && claudeConfig.apiKeyAuthenticationAllowed !== true
                 && Boolean(findClaudeExecutable()) && codexInstalled;
               const claudeInstalled = configuredClaude || portableClaude;
-              // Like Claude, a development worker needs no separate Cursor setup: a
-              // signed-in Cursor agent CLI plus the Codex CLI (which provides the
-              // sandbox) is enough. The CLI itself reports its install and sign-in.
+              // Like Claude, a development worker needs no separate Cursor setup: the
+              // Cursor agent CLI plus the Codex CLI (which provides the sandbox) is
+              // enough, once Cursor is signed in for Amadeus (its own sign-in, kept in
+              // Amadeus's Cursor folder, never the owner's).
               const detectedCursor = !configuredCursor && worker.developmentMode === true && codexInstalled ? detectCursor() : null;
-              // First time this Cursor version is seen: ask it, inside a real sandbox, whether its sign-in is reachable there.
-              if (detectedCursor?.install && detectedCursor.signedIn && !cursorSandboxSignInKnown(stateRoot, detectedCursor.install.version)) {
+              // Ask Cursor, inside a real sandbox, whether it is signed in for Amadeus (per version; re-asked weekly).
+              if (detectedCursor?.install && !cursorSandboxSignInKnown(stateRoot, detectedCursor.install.version)) {
                 try { await checkCursorSandboxSignIn(stateRoot, detectedCursor.install.version); }
-                catch { /* unanswered: the driver asks again before any Cursor job */ }
+                catch { /* unanswered: Cursor stays unavailable this time */ }
               }
-              // A Cursor version whose sign-in proved unreachable inside the sandbox stays refused (re-checked weekly or on update).
-              const sandboxRefusal = detectedCursor?.install ? cursorSandboxSignInRefusal(stateRoot, detectedCursor.install.version) : null;
-              const cursorDetection = detectedCursor && sandboxRefusal ? { ...detectedCursor, signedIn: false, reason: sandboxRefusal } : detectedCursor;
-              const cursorInstalled = configuredCursor || Boolean(cursorDetection?.install && cursorDetection.signedIn);
+              const cursorReady = Boolean(detectedCursor?.install && cursorSandboxSignInConfirmed(stateRoot, detectedCursor.install.version));
+              const cursorDetection = detectedCursor
+                ? { ...detectedCursor, signedIn: cursorReady, reason: cursorReady ? null : detectedCursor.install ? CURSOR_SANDBOX_SIGN_IN_REASON : detectedCursor.reason }
+                : null;
+              const cursorInstalled = configuredCursor || cursorReady;
               // Grok Build is not yet verified live, so it also needs the owner's opt-in
               // ("enabledProviders": ["grok-subscription-signin"]) and a subscription sign-in.
               const grokInstalled = worker.developmentMode === true && codexInstalled

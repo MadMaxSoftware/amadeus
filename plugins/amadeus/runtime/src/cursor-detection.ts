@@ -8,8 +8,11 @@
  * - The CLI itself says which version it runs (`--version`); that version's
  *   folder holds the bundled Node runtime and the agent's entry script, which
  *   the worker runs directly inside the sandbox.
- * - The CLI itself says whether it is signed in (`status`); nothing is read
- *   from its credential store.
+ * - Amadeus keeps its own Cursor sign-in, separate from the owner's: Cursor
+ *   signs in once from inside the worker sandbox (`agent login`), and stores
+ *   that sign-in in Amadeus's Cursor provider folder, the only place a Cursor
+ *   worker can read and refresh it. The owner's own Cursor sign-in is never
+ *   read or copied, and nothing is read from any credential store.
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
@@ -115,12 +118,22 @@ export function detectCursor(deps: CursorDetectionDependencies = {}): CursorDete
   return { install, signedIn, reason: signedIn ? null : "The Cursor agent CLI is installed but not signed in. Run `agent login`, then retry." };
 }
 
-/** Where the Cursor CLI keeps its sign-in marker file (the adapter exposes only this file to the worker). */
+/** Where the Cursor CLI keeps its sign-in file for a given environment (its own rule, per platform). */
 export function cursorAuthenticationFile(environment: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
   const home = environment.USERPROFILE || environment.HOME || homedir();
   return platform === "win32"
     ? join(environment.APPDATA ?? join(home, "AppData", "Roaming"), "Cursor", "auth.json")
     : join(environment.XDG_CONFIG_HOME ?? join(home, ".config"), "cursor", "auth.json");
+}
+
+/** Amadeus's own Cursor folders inside its state: the worker's APPDATA and home, where its sign-in lives. */
+export function amadeusCursorFolders(stateRoot: string, platform: NodeJS.Platform = process.platform) {
+  const providerRoot = join(stateRoot, "providers", "cursor");
+  const containedAppData = join(providerRoot, "appdata");
+  const containedUserProfile = join(providerRoot, "profile");
+  const authenticationFile = cursorAuthenticationFile({ APPDATA: containedAppData, XDG_CONFIG_HOME: containedAppData,
+    USERPROFILE: containedUserProfile, HOME: containedUserProfile }, platform);
+  return { providerRoot, containedAppData, containedUserProfile, authenticationFile, denyProbe: join(providerRoot, "deny-probe") };
 }
 
 /**
@@ -132,15 +145,11 @@ export function portableCursorConfig(config: Record<string, any>, options: {
   stateRoot: string; codex: Record<string, any>; detection?: CursorDetection; environment?: NodeJS.ProcessEnv;
 }): Record<string, any> {
   const detection = options.detection ?? detectCursor({ environment: options.environment });
-  if (!detection.install || !detection.signedIn) throw new Error(detection.reason ?? "Cursor is unavailable");
-  const providerRoot = join(options.stateRoot, "providers", "cursor");
-  const containedAppData = join(providerRoot, "appdata");
-  const containedUserProfile = join(providerRoot, "profile");
-  const denyProbe = join(providerRoot, "deny-probe");
-  for (const directory of [containedAppData, containedUserProfile, denyProbe]) mkdirSync(directory, { recursive: true });
+  // Only the install matters here: the worker uses Amadeus's own sign-in, checked inside the sandbox.
+  if (!detection.install) throw new Error(detection.reason ?? "Cursor is unavailable");
+  const { containedAppData, containedUserProfile, denyProbe, authenticationFile } = amadeusCursorFolders(options.stateRoot);
+  for (const directory of [containedAppData, containedUserProfile, denyProbe, dirname(authenticationFile)]) mkdirSync(directory, { recursive: true });
   const home = (options.environment ?? process.env).USERPROFILE || (options.environment ?? process.env).HOME || homedir();
-  const authenticationFile = cursorAuthenticationFile(options.environment ?? process.env);
-  if (!existsSync(authenticationFile)) throw new Error("The Cursor agent CLI reports it is signed in, but its sign-in marker file was not found.");
   const codex = options.codex;
   // Run Cursor's own bundled runtime from the Amadeus staging folder (see workerRuntimeStagingRoot).
   const staged = stageWorkerFolder(dirname(detection.install.executable), options.stateRoot, "cursor-agent", detection.install.version);
@@ -168,10 +177,13 @@ export function portableCursorConfig(config: Record<string, any>, options: {
   };
 }
 
-/** Why Cursor is refused when its sign-in cannot be reached from inside the sandbox. */
-export const CURSOR_SANDBOX_SIGN_IN_REASON = "Cursor is signed in on this computer, but its sign-in is kept where an isolated worker cannot reach it "
-  + "(Cursor reports \"not logged in\" inside the sandbox). Amadeus does not run Cursor without isolation, so Cursor stays unavailable; "
-  + "the other providers take its work.";
+/** The command that signs Cursor in for Amadeus (run from the installed Amadeus plugin folder or this repository). */
+export const CURSOR_SIGN_IN_COMMAND = "node scripts/cursor-sign-in.mjs";
+
+/** Why Cursor is refused when it is not signed in for Amadeus inside the sandbox. */
+export const CURSOR_SANDBOX_SIGN_IN_REASON = "Cursor is installed but not signed in for Amadeus. Amadeus keeps its own Cursor sign-in, "
+  + "separate from yours, so an isolated worker never reads your main sign-in. Sign Cursor in for Amadeus once with "
+  + `\`${CURSOR_SIGN_IN_COMMAND}\` in the Amadeus plugin folder (it opens Cursor's sign-in page); until then the other providers take its work.`;
 
 /** How long a recorded "not reachable in the sandbox" answer stands before Cursor is asked again. */
 const SANDBOX_SIGN_IN_RECHECK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -200,6 +212,20 @@ export function cursorSandboxSignInKnown(stateRoot: string, version: string, now
  * using a throwaway one-file project. No model call; only yes/no is kept.
  */
 export async function checkCursorSandboxSignIn(stateRoot: string, version: string): Promise<boolean> {
+  const { cursorSignedInInSandbox } = await import("./cursor-adapter.ts");
+  return await withThrowawayCursorSandbox(stateRoot, async (config, workspace, runtimeDirectory) => {
+    const signedIn = await cursorSignedInInSandbox(config, workspace, runtimeDirectory);
+    recordCursorSandboxSignIn(stateRoot, version, signedIn);
+    return signedIn;
+  });
+}
+
+/**
+ * Run one Cursor command inside a real worker sandbox over a throwaway
+ * one-file project: the same launch, grants and environment a Cursor job gets.
+ */
+export async function withThrowawayCursorSandbox<T>(stateRoot: string,
+  run: (config: any, workspace: string, runtimeDirectory: string) => T | Promise<T>): Promise<T> {
   const { mkdtempSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { execFileSync } = await import("node:child_process");
@@ -207,7 +233,6 @@ export async function checkCursorSandboxSignIn(stateRoot: string, version: strin
   const { writeDevelopmentManifest } = await import("./development-project.ts");
   const { materializeWorkspace } = await import("./worker-isolation.ts");
   const { prepareWorkspaceRuntimeRoot } = await import("./worker-runtime-layout.ts");
-  const { cursorSignedInInSandbox } = await import("./cursor-adapter.ts");
   const root = mkdtempSync(join(tmpdir(), "amadeus-cursor-sign-in-"));
   try {
     const project = join(root, "project");
@@ -220,12 +245,36 @@ export async function checkCursorSandboxSignIn(stateRoot: string, version: strin
     const codex = portableWorkerConfig({}, project);
     const config = portableCursorConfig({ developmentMode: true, writableWorkspacePaths: [] }, { stateRoot, codex }) as any;
     const runtimeRoot = prepareWorkspaceRuntimeRoot(workspace);
-    const signedIn = cursorSignedInInSandbox({ ...config, runtimeConfigurationRoot: runtimeRoot }, workspace, join(runtimeRoot, "sign-in-check"));
-    recordCursorSandboxSignIn(stateRoot, version, signedIn);
-    return signedIn;
+    return await run({ ...config, runtimeConfigurationRoot: runtimeRoot }, workspace, join(runtimeRoot, "sign-in-check"));
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    // Cleanup never hides the answer; a folder still in use is retried, then left for the system's temp clean-up.
+    try { rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* left in the temp folder */ }
   }
+}
+
+/** Whether Cursor recently said, inside the sandbox, that it is signed in for Amadeus (this version). */
+export function cursorSandboxSignInConfirmed(stateRoot: string, version: string, now = Date.now()): boolean {
+  try {
+    const record = JSON.parse(readFileSync(sandboxSignInRecord(stateRoot), "utf8"));
+    return record.version === version && record.signedInInSandbox === true && now - Date.parse(record.checkedAt) < SANDBOX_SIGN_IN_RECHECK_MS;
+  } catch { return false; }
+}
+
+/**
+ * Sign Cursor in (or out) for Amadeus: runs Cursor's own `login`/`logout`
+ * inside a worker sandbox, so the sign-in is stored in Amadeus's Cursor folder,
+ * then asks Cursor there whether it is signed in and records the answer.
+ */
+export async function signCursorInForAmadeus(stateRoot: string, action: "login" | "logout" = "login"): Promise<{ signedIn: boolean; version: string; timedOut: boolean }> {
+  const install = findCursorInstall();
+  if (!install) throw new Error("The Cursor agent CLI is not installed (no working `agent` command was found).");
+  const { runCursorAccountCommandInSandbox, cursorSignedInInSandbox } = await import("./cursor-adapter.ts");
+  return await withThrowawayCursorSandbox(stateRoot, async (config, workspace, runtimeDirectory) => {
+    const { timedOut } = await runCursorAccountCommandInSandbox(config, workspace, runtimeDirectory, action);
+    const signedIn = await cursorSignedInInSandbox(config, workspace, runtimeDirectory);
+    recordCursorSandboxSignIn(stateRoot, install.version, signedIn);
+    return { signedIn, version: install.version, timedOut };
+  });
 }
 
 /** The plain reason Cursor is unavailable, when this version was found unusable in the sandbox recently. */

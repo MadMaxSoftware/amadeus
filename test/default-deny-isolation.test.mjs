@@ -10,7 +10,8 @@ import { tmpdir } from 'node:os';
 import { join, win32 } from 'node:path';
 import { declaredJobTools, findOnPath, jobToolReadPaths, toolInstallFolder } from '../src/worker-tool-paths.ts';
 import { machinePublicPaths, outsideProbeTargets, grantedPaths } from '../src/isolation-outside-probe.mjs';
-import { cursorSandboxSignInRefusal, cursorSignedIn, detectCursor, recordCursorSandboxSignIn } from '../src/cursor-detection.ts';
+import { amadeusCursorFolders, cursorSandboxSignInConfirmed, cursorSandboxSignInRefusal, cursorSignedIn, detectCursor, recordCursorSandboxSignIn } from '../src/cursor-detection.ts';
+import { amadeusOwnedCursorSignInFolder } from '../src/cursor-adapter.ts';
 import { workerGitEnvironment } from '../src/worker-environment.ts';
 import { refreshClaudeSignIn } from '../src/claude-adapter.ts';
 import { workerRuntimeStagingRoot, stageWorkerFolder } from '../src/portable-runtime.ts';
@@ -127,16 +128,34 @@ test('Cursor is found from its CLI and its own sign-in answer on another machine
   assert.match(detectCursor({ ...deps, environment: { PATH: '' } }).reason, /not installed/);
 });
 
-test('a Cursor version whose sign-in is unreachable in the sandbox stays refused until it changes or a week passes', (t) => {
+test('Cursor takes work only after it said, inside the sandbox, that it is signed in for Amadeus', (t) => {
   const state = mkdtempSync(join(tmpdir(), 'amadeus-cursor-refusal-'));
   t.after(() => rmSync(state, { recursive: true, force: true }));
+  assert.equal(cursorSandboxSignInConfirmed(state, 'v1'), false, 'never asked: not available');
   assert.equal(cursorSandboxSignInRefusal(state, 'v1'), null);
   recordCursorSandboxSignIn(state, 'v1', false);
-  assert.match(cursorSandboxSignInRefusal(state, 'v1'), /does not run Cursor without isolation/);
+  assert.equal(cursorSandboxSignInConfirmed(state, 'v1'), false);
+  assert.match(cursorSandboxSignInRefusal(state, 'v1'), /not signed in for Amadeus.*cursor-sign-in/s);
   assert.equal(cursorSandboxSignInRefusal(state, 'v2'), null, 'an update is checked again');
   assert.equal(cursorSandboxSignInRefusal(state, 'v1', Date.now() + 8 * 24 * 3600 * 1000), null, 'checked again after a week');
   recordCursorSandboxSignIn(state, 'v1', true);
   assert.equal(cursorSandboxSignInRefusal(state, 'v1'), null);
+  assert.equal(cursorSandboxSignInConfirmed(state, 'v1'), true);
+  assert.equal(cursorSandboxSignInConfirmed(state, 'v2'), false, 'an update must say so again');
+  assert.equal(cursorSandboxSignInConfirmed(state, 'v1', Date.now() + 8 * 24 * 3600 * 1000), false, 'asked again after a week');
+});
+
+test('Cursor workers get Amadeus\'s own sign-in folder, never the owner\'s, on any machine', { skip: windowsOnly }, () => {
+  const state = 'Q:\\Somewhere\\amadeus-state';
+  const folders = amadeusCursorFolders(state, 'win32');
+  assert.equal(folders.authenticationFile, 'Q:\\Somewhere\\amadeus-state\\providers\\cursor\\appdata\\Cursor\\auth.json');
+  assert.equal(amadeusOwnedCursorSignInFolder(folders), 'Q:\\Somewhere\\amadeus-state\\providers\\cursor\\appdata\\Cursor');
+  // A sign-in kept anywhere else (such as the owner's own roaming folder) is never made writable.
+  assert.equal(amadeusOwnedCursorSignInFolder({ authenticationFile: 'Q:\\Users\\someone\\AppData\\Roaming\\Cursor\\auth.json',
+    containedAppData: folders.containedAppData }), null);
+  assert.equal(amadeusOwnedCursorSignInFolder({ authenticationFile: join(folders.containedAppData, 'auth.json'),
+    containedAppData: folders.containedAppData }), null, 'never the whole contained APPDATA');
+  assert.match(amadeusCursorFolders('/srv/state', 'linux').authenticationFile.replaceAll('\\', '/'), /\/srv\/state\/providers\/cursor\/appdata\/cursor\/auth\.json$/);
 });
 
 test('worker Git uses no user settings and trusts only its own workspace', () => {
