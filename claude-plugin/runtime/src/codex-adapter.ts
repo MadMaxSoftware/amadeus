@@ -193,7 +193,7 @@ export function buildCodexInvocation(
   config: CodexAdapterConfig,
   workspace: string,
   objective: string,
-  options: { allowWorkingChanges?: boolean } = {},
+  options: { allowWorkingChanges?: boolean; expectedWorkingDiffSha256?: string | null } = {},
 ): string[] {
   if (!objective.trim()) throw new Error("objective is required");
   if (config.windowsSandbox !== "mxc") throw new Error("Codex workers require the MXC Windows sandbox");
@@ -201,7 +201,7 @@ export function buildCodexInvocation(
   const resolvedWorkspace = resolve(workspace);
   const deniedSourceRoot = resolve(config.deniedSourceRoot);
   assertWorkspaceOutsideProject(resolvedWorkspace, deniedSourceRoot, "Worker workspace must not be inside the denied source root");
-  verifyWorkspace(workspace, { allowWorkingChanges: options.allowWorkingChanges });
+  verifyWorkspace(workspace, { allowWorkingChanges: options.allowWorkingChanges, expectedWorkingDiffSha256: options.expectedWorkingDiffSha256 });
   const writablePaths = normalizeWritableWorkspacePaths(config.writableWorkspacePaths);
   const projectScope = normalizeSharedProjectScope(config, { label: "Codex", deniedPaths: "ancestors" });
   if (projectScope && (!config.isolationReceipt || !isAbsolute(config.isolationReceipt))) {
@@ -260,14 +260,15 @@ export function buildCodexSandboxCommand(
   ];
 }
 
-export function codexIsolationEnvelope(config: CodexAdapterConfig, workspace: string): Omit<CodexIsolationReceipt,
+export function codexIsolationEnvelope(config: CodexAdapterConfig, workspace: string,
+  options: { expectedWorkingDiffSha256?: string | null } = {}): Omit<CodexIsolationReceipt,
   "schemaVersion" | "authoritativeRepositoryDenied" | "outsideWorkspaceReadsDenied" | "protectedEvidenceDenied" | "testedAt"> {
   if (!config.isolationAcceptanceHarness || !isAbsolute(config.isolationAcceptanceHarness)) {
     throw new Error("Codex isolation acceptance harness is not configured");
   }
   const executablePath = resolveConfiguredCodexExecutable(config);
   const codeModeHost = resolve(config.codeModeHostExecutable!);
-  const args = buildCodexInvocation(config, workspace, "isolation-envelope-fingerprint");
+  const args = buildCodexInvocation(config, workspace, "isolation-envelope-fingerprint", options);
   const permissionDefinition = args.find((value) =>
     typeof value === "string" && value.startsWith(`permissions.${CODEX_PERMISSION_PROFILE}=`));
   if (!permissionDefinition) throw new Error("Codex effective permission profile could not be derived");

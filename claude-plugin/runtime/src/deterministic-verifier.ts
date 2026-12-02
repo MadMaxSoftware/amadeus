@@ -70,6 +70,7 @@ export class DeterministicVerifier implements VerificationDriver {
           workspace,
           artifactRoot: this.options.artifactRoot,
           workspaceId,
+          expectedWorkingDiffSha256: result.patch?.sha256 ?? null,
         });
     }
     // Verification intentionally runs after the worker has produced a patch, so

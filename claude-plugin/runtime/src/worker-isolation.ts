@@ -61,14 +61,21 @@ export function workingDiffSha256(workspace: string): string {
   return createHash("sha256").update(diff).digest("hex").toUpperCase();
 }
 
+/** The workspace holds exactly this recorded change (a patch hash) and nothing else. */
+function holdsOnlyChange(workspace: string, sha256: string): boolean {
+  const expected = String(sha256 ?? "").toUpperCase();
+  try {
+    return /^[0-9A-F]{64}$/.test(expected) && workingDiffSha256(workspace) === expected
+      && !git(workspace, ["ls-files", "--others", "--exclude-standard"]);
+  } catch { return false; }
+}
+
 /** A fresh recovery workspace may hold exactly the seeded patch the host applied, and nothing else. */
 function holdsOnlyRecordedSeed(workspace: string): boolean {
   const record = join(workspace, ".git", SEED_RECORD);
   if (!existsSync(record)) return false;
   try {
-    const expected = String(JSON.parse(readFileSync(record, "utf8")).sha256 ?? "").toUpperCase();
-    return /^[0-9A-F]{64}$/.test(expected) && workingDiffSha256(workspace) === expected
-      && !git(workspace, ["ls-files", "--others", "--exclude-standard"]);
+    return holdsOnlyChange(workspace, String(JSON.parse(readFileSync(record, "utf8")).sha256 ?? ""));
   } catch { return false; }
 }
 
@@ -248,7 +255,12 @@ export function materializeWritableWorkspacePaths(workspaceInput: string, paths:
   }
 }
 
-export function verifyWorkspace(workspaceInput: string, options: { allowWorkingChanges?: boolean } = {}): IsolationReceipt {
+/**
+ * allowWorkingChanges: the caller checks a finished change itself (independent
+ * verification). expectedWorkingDiffSha256: the workspace may hold exactly this
+ * captured patch and nothing else, as after a finished job.
+ */
+export function verifyWorkspace(workspaceInput: string, options: { allowWorkingChanges?: boolean; expectedWorkingDiffSha256?: string | null } = {}): IsolationReceipt {
   const workspace = realpathSync(workspaceInput);
   const receipt = JSON.parse(readFileSync(join(workspace, receiptName), "utf8")) as IsolationReceipt;
   if (receipt.schemaVersion !== 1 || !Array.isArray(receipt.files)) throw new Error("Invalid isolation receipt");
@@ -268,7 +280,8 @@ export function verifyWorkspace(workspaceInput: string, options: { allowWorkingC
     if (!expected.has(path)) throw new Error(`Unexpected path reachable through Git history: ${path}`);
   }
   if (new Set(reachable).size !== expected.size) throw new Error("Git history does not match isolation receipt");
-  if (!options.allowWorkingChanges && git(workspace, ["status", "--porcelain=v1"]) && !holdsOnlyRecordedSeed(workspace)) {
+  if (!options.allowWorkingChanges && git(workspace, ["status", "--porcelain=v1"]) && !holdsOnlyRecordedSeed(workspace)
+    && !(options.expectedWorkingDiffSha256 && holdsOnlyChange(workspace, options.expectedWorkingDiffSha256))) {
     throw new Error("Worker repository is not clean");
   }
   return receipt;

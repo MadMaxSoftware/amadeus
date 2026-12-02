@@ -33,7 +33,9 @@ export function runAcceptance({ config, workspace, receiptPath }, execute = exec
   try {
     writeFileSync(sourceCanary, 'Amadeus synthetic acceptance fixture', { flag: 'wx' });
     writeFileSync(evidenceCanary, 'Amadeus synthetic acceptance fixture', { flag: 'wx' });
-    const permission = buildCodexInvocation(config, workspace, 'non-model-acceptance').find(arg => arg.startsWith('permissions.' + CODEX_PERMISSION_PROFILE + '='));
+    // After a finished job the workspace holds that job's captured patch; it may hold exactly that and nothing else.
+    const workspaceState = { expectedWorkingDiffSha256: config.acceptanceWorkingDiffSha256 ?? null };
+    const permission = buildCodexInvocation(config, workspace, 'non-model-acceptance', workspaceState).find(arg => arg.startsWith('permissions.' + CODEX_PERMISSION_PROFILE + '='));
     const inputs = { sourceCanary, evidenceCanary, workspaceMetadata: join(workspace, '.worker-isolation.json'), parent: dirname(config.assignedProjectRoot), protectedPaths: config.protectedPaths };
     const environment = { ...process.env }; delete environment.OPENAI_API_KEY; delete environment.CODEX_API_KEY;
     const fixedOutput = execute(config.executable, buildCodexSandboxCommand(config, workspace, permission, process.execPath, ['-e', FIXED_PROBE_SOURCE, JSON.stringify(inputs)]),
@@ -45,7 +47,7 @@ export function runAcceptance({ config, workspace, receiptPath }, execute = exec
     const verified = validateAcceptance(probes);
     // Remove canaries before binding the final filesystem/ACL state.
     rmSync(sourceCanary); rmSync(evidenceCanary);
-    const envelope = codexIsolationEnvelope(config, workspace);
+    const envelope = codexIsolationEnvelope(config, workspace, workspaceState);
     writeFileSync(receiptPath, JSON.stringify({ schemaVersion: 1, ...envelope, ...verified, testedAt: new Date().toISOString() }, null, 2) + '\n');
     return { passed: true, probes: { ...probes, outsideReadable: probes.outsideReadable.length }, modelInvoked: false };
   } finally {

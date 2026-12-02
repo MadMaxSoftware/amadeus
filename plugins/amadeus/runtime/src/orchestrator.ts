@@ -1,4 +1,5 @@
 import { Coordinator } from "./coordinator.ts";
+import { pathsOutsideLimits, statedPathLimits } from "./goal-path-limits.ts";
 import type { CodexUsage } from "./usage-accounting.ts";
 import type { GoalDecision } from "./goal-protocol.ts";
 import { listDirtyPaths, type MilestoneGitResult } from "./milestone-git.ts";
@@ -14,6 +15,8 @@ export type PatchArtifact = {
   lineEndingOnlyLines?: number;
   /** Project-relative paths reported by Git for deterministic test discovery. */
   changedPaths?: string[];
+  /** Untracked test-runner and tool output removed from the workspace before capture. */
+  removedToolOutput?: string[];
 };
 
 export type WorkerResult = {
@@ -323,6 +326,40 @@ export class Orchestrator {
           const detail = `Patch rejected before checkpoint or apply: ${result.patch.lineEndingOnlyLines} line-ending-only changes exceed ${result.patch.semanticChangedLines ?? "unknown"} substantive changed lines.`;
           this.coordinator.recordAuditNote(jobId, "line_ending_churn_rejected", detail);
           this.coordinator.finish(jobId, "failed", detail, result.resultArtifactPath);
+          return this.coordinator.getJob(jobId);
+        }
+        // Files outside the goal's stated path limits are flagged before anything is
+        // verified or applied; the change is held, and a recovery starts from it.
+        const limits = claimed.goal_id
+          ? statedPathLimits(String(this.coordinator.getGoal(String(claimed.goal_id)).constraints_text ?? "")) ?? []
+          : [];
+        const outsideLimits = pathsOutsideLimits(result.patch.changedPaths ?? [], limits);
+        if (outsideLimits.length) {
+          const shown = outsideLimits.slice(0, 20).join(", ") + (outsideLimits.length > 20 ? ` and ${outsideLimits.length - 20} more` : "");
+          const detail = `Patch held before verification or apply: ${outsideLimits.length} changed file${outsideLimits.length === 1 ? " is" : "s are"} outside the goal's stated limits (${limits.join(", ")}): ${shown}.`;
+          this.coordinator.recordAuditNote(jobId, "paths_outside_goal_limits", JSON.stringify({
+            schemaVersion: 1, limits, outsideLimits, patch: { path: result.patch.path, sha256: result.patch.sha256.toUpperCase() },
+            authoritativeWorkspaceModified: false,
+          }));
+          // The recovery iteration's workspace is seeded with this patch, so only the stray files need undoing.
+          this.coordinator.recordAuditNote(jobId, "verification_recovery_required", JSON.stringify({
+            schemaVersion: 1, summary: detail, evidence: [result.patch.path], checks: [],
+            patch: { path: result.patch.path, sha256: result.patch.sha256.toUpperCase() },
+            authoritativeWorkspaceModified: false,
+          }));
+          const decision: GoalDecision = {
+            status: "blocked",
+            summary: detail,
+            evidence: [`Files outside the goal's limits: ${outsideLimits.join(", ")}`],
+            nextObjective: null,
+            question: null,
+            recovery: {
+              diagnosis: detail,
+              nextObjective: `Your workspace starts with the held change already applied: do not redo it. Undo every change outside ${limits.join(", ")} (restore changed files, delete new ones), keep the work inside those limits, rerun the focused tests, then resume the original milestone.`,
+              scope: "same-approved-scope",
+            },
+          };
+          this.coordinator.finishGoalIteration(jobId, detail, result.resultArtifactPath, decision);
           return this.coordinator.getJob(jobId);
         }
         if (result.patch.changedFiles > (this.options.maximumChangedFiles ?? Infinity)
