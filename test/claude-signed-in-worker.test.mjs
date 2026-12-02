@@ -271,7 +271,8 @@ test('without a host or preference signal, routing keeps the Codex-first default
     catalog,
   });
   assert.equal(bothFailedNoClaude.provider, 'codex-chatgpt-signin');
-  assert.equal(bothFailedNoClaude.model, 'gpt-workhorse');
+  // Providers avoided after outages or limits never raise the tier.
+  assert.equal(bothFailedNoClaude.model, 'gpt-efficient');
 
   assert.equal(providerToAvoidAfterAuthorizedRetry({
     jobStatus: 'failed',
@@ -282,7 +283,11 @@ test('without a host or preference signal, routing keeps the Codex-first default
   assert.deepEqual(providersToAvoidForRetryChain([
     { jobStatus: 'completed', retryAuthorized: false, provider: 'codex-chatgpt-signin', failureDetail: 'Implemented the fallback' },
     { jobStatus: 'failed', retryAuthorized: false, provider: 'cursor-browser-login', failureDetail: 'cursor isolation acceptance harness is unavailable' },
-  ]), ['cursor-browser-login']);
+  ]), []);
+  // A missing harness is a configuration failure: the same route is retried once preflight repairs it.
+  assert.deepEqual(providersToAvoidForRetryChain([
+    { jobStatus: 'failed', retryAuthorized: false, provider: 'cursor-browser-login', failureDetail: 'cursor isolation acceptance harness is unavailable' },
+  ]), []);
 
   const plan = planWorkRoute({
     objective: 'Implement the helper function',

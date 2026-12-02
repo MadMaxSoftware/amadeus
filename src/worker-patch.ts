@@ -6,6 +6,7 @@ import type { PatchArtifact } from "./orchestrator.ts";
 import { excludedDevelopmentPath } from "./development-project.ts";
 import { SEED_RECORD, workingDiffSha256 } from "./worker-isolation.ts";
 import { removeToolOutput } from "./worker-tool-output.ts";
+import { removeUnrequestedScratch } from "./worker-scratch.ts";
 
 type TextLine = { text: string; eol: string };
 
@@ -77,10 +78,13 @@ export function normalizeTrackedLineEndings(workspace: string, trackedPaths: str
 }
 
 /** Collect tracked edits and new files on the host, without giving workers Git access. */
-export function captureWorkerPatch(workspace: string, allowedPaths: string[], artifactRoot: string, workspaceId: string): PatchArtifact | undefined {
+export function captureWorkerPatch(workspace: string, allowedPaths: string[], artifactRoot: string, workspaceId: string,
+  options: { taskText?: string } = {}): PatchArtifact | undefined {
   const git = (args: string[]) => runGit(workspace, args);
   // Test-runner and tool output is never part of the job's change.
   const removedToolOutput = removeToolOutput(workspace);
+  // Nor are a worker's own notes in a new hidden folder the task never named.
+  const leftOutScratch = options.taskText === undefined ? [] : removeUnrequestedScratch(workspace, options.taskText);
   const allowed = (path: string) => allowedPaths.some((root) => root === "." ? !excludedDevelopmentPath(path) : path === root || path.startsWith(`${root}/`));
   const headPaths = new Set(git(["ls-tree", "-r", "--name-only", "-z", "HEAD"]).split("\0").filter(Boolean));
   const initialTracked = git(["diff", "HEAD", "--name-only", "-z"]).split("\0").filter(Boolean);
@@ -124,7 +128,7 @@ export function captureWorkerPatch(workspace: string, allowedPaths: string[], ar
   return { path, sha256: createHash("sha256").update(patch).digest("hex").toUpperCase(), bytes: Buffer.byteLength(patch),
     changedFiles: numstat.length, changedLines, semanticChangedLines, lineEndingOnlyLines,
     changedPaths: [...new Set([...tracked, ...untracked])].sort(),
-    ...(removedToolOutput.length ? { removedToolOutput } : {}) };
+    ...(removedToolOutput.length ? { removedToolOutput } : {}), ...(leftOutScratch.length ? { leftOutScratch } : {}) };
 }
 
 /**

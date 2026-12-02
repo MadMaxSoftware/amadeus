@@ -228,3 +228,17 @@ export function formatGoalIterationObjective(input: {
     '{"status":"continue|complete|needs_approval|blocked","summary":"what was established","evidence":["specific check or artifact"],"nextObjective":"required only for continue","nextStreamObjective":"only for status complete with another roadmap milestone; otherwise null","remainingCriterion":"exact unmet success-criterion evidence gap; required only for continue","question":"required only for needs_approval","recovery":null,"hostHandoff":null,"nextRoute":null}',
   ].join("\n\n");
 }
+
+/**
+ * An escalated step does the part that needs a stronger model, then steps back
+ * down: diagnosis, design and the change plan here; routine implementation
+ * handed to the next step, which starts again on the cheapest capable route;
+ * checks are run by ordinary software.
+ */
+export const STEP_DOWN_GUIDANCE = "Routing: this step runs on a stronger model only because it needs diagnosis, design or a change plan. Do the part that needs that judgment: find the cause, decide the change, and make the changes that need careful reasoning. If routine implementation remains after that, finish with decision continue and put the exact change plan in nextObjective: the next step runs it on the cheapest capable model, and Amadeus's own checks verify it without a model. Do not request a stronger nextRoute for routine work.";
+
+export function withStepDownGuidance(objective: string, route: { capabilityTier: string; taskClass: string }): string {
+  const escalated = (route.capabilityTier === "workhorse" || route.capabilityTier === "frontier") && route.taskClass !== "explicit";
+  if (!escalated || objective.includes(STEP_DOWN_GUIDANCE)) return objective;
+  return `${objective}\n\n${STEP_DOWN_GUIDANCE}`;
+}

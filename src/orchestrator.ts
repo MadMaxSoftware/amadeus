@@ -17,6 +17,8 @@ export type PatchArtifact = {
   changedPaths?: string[];
   /** Untracked test-runner and tool output removed from the workspace before capture. */
   removedToolOutput?: string[];
+  /** New hidden folders of worker notes the task never named; left out of the patch. */
+  leftOutScratch?: string[];
 };
 
 export type WorkerResult = {
@@ -103,6 +105,15 @@ export type VerificationReceipt = {
     outputTail?: string }>;
   /** Re-captured after the project's declared build step; applied instead of the worker's own patch. */
   patch?: PatchArtifact;
+  /**
+   * When the project declares no test policy: the policy Amadeus suggests for the test setup it
+   * found, and its dry run on an unchanged copy. Informational only; never gates the patch.
+   */
+  suggestedPolicy?: {
+    setups: Array<{ setup: string; evidence: string }>;
+    files: Array<{ path: string; json?: unknown; merge?: unknown }>;
+    dryRun: { passed: boolean; checks: VerificationReceipt["checks"]; error?: string; cached?: boolean };
+  };
 };
 
 export interface VerificationDriver {
@@ -327,6 +338,11 @@ export class Orchestrator {
           this.coordinator.recordAuditNote(jobId, "line_ending_churn_rejected", detail);
           this.coordinator.finish(jobId, "failed", detail, result.resultArtifactPath);
           return this.coordinator.getJob(jobId);
+        }
+        if (result.patch.leftOutScratch?.length) {
+          // Flagged, and kept out of the patch: hidden scratch folders the task never named.
+          this.coordinator.recordAuditNote(jobId, "patch_files_left_out", JSON.stringify({ schemaVersion: 1,
+            reason: "new hidden folders the task did not name (worker scratch notes)", folders: result.patch.leftOutScratch }));
         }
         // Files outside the goal's stated path limits are flagged before anything is
         // verified or applied; the change is held, and a recovery starts from it.

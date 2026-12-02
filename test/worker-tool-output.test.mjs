@@ -118,3 +118,85 @@ test('a patch with files outside the goal\'s limits is flagged and held before v
   // The recovery starts from the held change, so only the stray file needs undoing.
   assert.deepEqual(coordinator.recoverySeedPatch(goalId, 2), { path: patch.path, sha256: patch.sha256.toUpperCase() });
 });
+
+// The verify step after a Cursor or Claude job re-runs the Codex isolation
+// acceptance on the finished workspace. That workspace holds the worker's
+// edits, so the acceptance must accept exactly the captured patch, not demand
+// an unchanged workspace, while the clean-start check before dispatch stays.
+async function verifyStepAcceptance(t, ws, artifacts, patch) {
+  const { prepareWorkspaceIsolationAcceptance } = await import('../src/workspace-isolation-acceptance.ts');
+  const { buildCodexInvocation } = await import('../src/codex-adapter.ts');
+  // Stand-in harness: records the config the verify step hands the real one.
+  const harness = join(artifacts, 'record-config.mjs');
+  mkdirSync(artifacts, { recursive: true });
+  writeFileSync(harness, "import { copyFileSync, writeFileSync } from 'node:fs';\n"
+    + "const arg = (n) => process.argv[process.argv.indexOf(n) + 1];\n"
+    + "copyFileSync(arg('-ConfigPath'), arg('-ReceiptPath') + '.seen.json');\n"
+    + "writeFileSync(arg('-ReceiptPath'), '{}');\n");
+  const source = join(ws, '..', '..', 'project');
+  const config = { executable: 'codex', model: null, reasoningEffort: 'low', windowsSandbox: 'mxc',
+    permissionProfile: 'amadeus_task_worker', approvalPolicy: 'never', deniedSourceRoot: source,
+    writableWorkspacePaths: ['.'], isolationAcceptanceHarness: harness };
+  prepareWorkspaceIsolationAcceptance({ adapter: 'codex', config, workspace: ws, artifactRoot: artifacts,
+    workspaceId: 'w1-verify', expectedWorkingDiffSha256: patch.sha256 });
+  const seen = JSON.parse(readFileSync(join(artifacts, 'w1-verify.codex-isolation.receipt.json.seen.json'), 'utf8'));
+  // Exactly what portable-acceptance.mjs passes to buildCodexInvocation.
+  const workspaceState = { expectedWorkingDiffSha256: seen.acceptanceWorkingDiffSha256 ?? null };
+  return { seen, run: () => buildCodexInvocation(seen, ws, 'non-model-acceptance', workspaceState),
+    preDispatch: () => buildCodexInvocation(config, ws, 'objective') };
+}
+
+test('the verify step accepts a finished job whose worker edited files', { skip: NEEDS_WORKER_WORKSPACE }, async (t) => {
+  const { ws, artifacts } = workspace(t);
+  writeFileSync(join(ws, 'src', 'app.py'), 'VALUE = 2\n');
+  mkdirSync(join(ws, 'docs'), { recursive: true });
+  writeFileSync(join(ws, 'docs', 'notes.md'), '# Notes\n');
+  const patch = captureWorkerPatch(ws, ['.'], artifacts, 'w1');
+  assert.deepEqual(patch.changedPaths, ['docs/notes.md', 'src/app.py']);
+  const { seen, run, preDispatch } = await verifyStepAcceptance(t, ws, artifacts, patch);
+  assert.equal(seen.acceptanceWorkingDiffSha256, patch.sha256.toUpperCase());
+  assert.ok(run().some((arg) => arg.startsWith('permissions.')));
+  // Before dispatch a workspace must still start unchanged.
+  assert.throws(preDispatch, /not clean/);
+});
+
+test('the verify step still refuses a finished job with an unexpected extra file', { skip: NEEDS_WORKER_WORKSPACE }, async (t) => {
+  const { ws, artifacts } = workspace(t);
+  writeFileSync(join(ws, 'src', 'app.py'), 'VALUE = 2\n');
+  const patch = captureWorkerPatch(ws, ['.'], artifacts, 'w1');
+  writeFileSync(join(ws, 'src', 'unexpected.py'), 'EXTRA = True\n');
+  const { run } = await verifyStepAcceptance(t, ws, artifacts, patch);
+  assert.throws(run, /not clean/);
+  // An edit made after the capture is refused too.
+  rmSync(join(ws, 'src', 'unexpected.py'));
+  writeFileSync(join(ws, 'src', 'app.py'), 'VALUE = 3\n');
+  assert.throws(run, /not clean/);
+});
+
+// A worker's own scratch notes in a new dot-folder are not part of the task's change.
+test('new files in a new dot-folder the task never named are left out of the patch and recorded', { skip: NEEDS_WORKER_WORKSPACE }, (t) => {
+  const { ws, artifacts } = workspace(t);
+  writeFileSync(join(ws, 'src', 'app.py'), 'VALUE = 2\n');
+  mkdirSync(join(ws, '.worker-notes', 'iteration-3'), { recursive: true });
+  writeFileSync(join(ws, '.worker-notes', 'iteration-3', 'plan.md'), '# my plan\n');
+  // A project tool's own configuration folder is project work, not scratch.
+  mkdirSync(join(ws, '.github', 'workflows'), { recursive: true });
+  writeFileSync(join(ws, '.github', 'workflows', 'ci.yml'), 'on: push\n');
+  const patch = captureWorkerPatch(ws, ['.'], artifacts, 'w1', { taskText: 'Change VALUE to 2 and add a CI workflow' });
+  assert.deepEqual(patch.changedPaths, ['.github/workflows/ci.yml', 'src/app.py']);
+  assert.deepEqual(patch.leftOutScratch, ['.worker-notes']);
+  assert.ok(!readFileSync(patch.path, 'utf8').includes('my plan'));
+  assert.ok(!existsSync(join(ws, '.worker-notes')));
+});
+
+test('a dot-folder the task names, or one the project already has, stays in the patch', { skip: NEEDS_WORKER_WORKSPACE }, (t) => {
+  const { ws, artifacts } = workspace(t);
+  mkdirSync(join(ws, '.worker-notes'), { recursive: true });
+  writeFileSync(join(ws, '.worker-notes', 'plan.md'), '# kept\n');
+  const named = captureWorkerPatch(ws, ['.'], artifacts, 'w1', { taskText: 'Write the plan into .worker-notes/plan.md' });
+  assert.deepEqual(named.changedPaths, ['.worker-notes/plan.md']);
+  assert.equal(named.leftOutScratch, undefined);
+  // Without task text (a re-capture after a build step) nothing is left out.
+  const unnamed = captureWorkerPatch(ws, ['.'], artifacts, 'w1b');
+  assert.deepEqual(unnamed.changedPaths, ['.worker-notes/plan.md']);
+});

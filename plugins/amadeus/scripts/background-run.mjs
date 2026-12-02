@@ -118,31 +118,49 @@ export function lastRun(database, goalId) {
   return { ...state, directory, result: existsSync(resultPath) ? JSON.parse(readFileSync(resultPath, "utf8")) : null };
 }
 
-export async function launchBackground(server, args, paths) {
+const TERMINAL_RUN_STATES = ["finished", "refused", "failed"];
+
+function pendingPath(database, goalId) {
+  return join(dirname(database), "pending-goal-runs", `${goalId}.json`);
+}
+
+/**
+ * Start a background run, or queue it behind a live run of another goal in the same project.
+ * `fromPending` starts a queued request: it is skipped when the queue entry is already gone
+ * (another host started it), keeps its place when it must wait again, and leaves the queue
+ * in the same admission step that takes the run lock, so two hosts never start it twice.
+ */
+export async function launchBackground(server, args, paths, options = {}) {
   const roots = join(dirname(paths.database), "active-goal-runs");
   mkdirSync(roots, { recursive: true });
   let lock;
   const admission = await withRunAdmissionLock(paths.database, async () => {
+    if (options.fromPending && !existsSync(pendingPath(paths.database, args.goalId))) {
+      return { result: { started: false, skipped: true } };
+    }
     let active = activeRun(paths.database, args.projectRoot ?? null);
     // A terminal background run can leave its lock behind when the host exits
     // between writing the result and cleanup. Preserve the run directory, but
     // retire only that dead terminal lock so it cannot block a new goal.
-    if (active?.alive === false && ["finished", "refused", "failed"].includes(String(active.state))) {
+    if (active?.alive === false && TERMINAL_RUN_STATES.includes(String(active.state))) {
       const archivedLock = `${active.lock}.retired-${Date.now()}`;
       renameSync(active.lock, archivedLock);
       active = null;
     }
     if (active) {
       if (active.alive !== false && active.goalId && active.goalId !== args.goalId) {
-        const pending = join(dirname(paths.database), "pending-goal-runs");
-        mkdirSync(pending, { recursive: true });
-        save(join(pending, `${args.goalId}.json`), { server, args, paths, queuedAt: new Date().toISOString() });
-        return { result: { started: false, queued: true, background: { goalId: args.goalId, projectRoot: args.projectRoot ?? null, state: "queued" } } };
+        if (!options.fromPending) {
+          mkdirSync(join(dirname(paths.database), "pending-goal-runs"), { recursive: true });
+          save(pendingPath(paths.database, args.goalId), { server, args, paths, queuedAt: new Date().toISOString() });
+        }
+        return { result: { started: false, queued: true, background: { goalId: args.goalId, projectRoot: args.projectRoot ?? null,
+          state: "queued", waitingForGoalId: active.goalId } } };
       }
       return { result: { ready: false, blockers: ["An existing background run for this project must finish or be reconciled before another can start."], background: active } };
     }
     lock = join(roots, projectKey(args.projectRoot));
     mkdirSync(lock);
+    if (options.fromPending) rmSync(pendingPath(paths.database, args.goalId), { force: true });
     return { result: null };
   });
   if (admission.result) return admission.result;
@@ -187,8 +205,32 @@ export async function drainPending(database, currentServer = null) {
     // Pending requests can outlive a cache-busted plugin installation. Rebase
     // them onto the server that owns the current background run rather than a
     // cached path saved by an older installation.
-    const result = await launchBackground(currentServer ?? next.server, next.args, next.paths);
-    if (result.started) cancelPending(database, next.args.goalId);
+    await launchBackground(currentServer ?? next.server, next.args, next.paths, { fromPending: true });
+  }
+}
+
+/**
+ * The run a queued goal waits for, and whether it can still start by itself: it can while
+ * that run is alive, or when nothing (or only a finished, dead run) is ahead of it. A run
+ * whose host stopped mid-work keeps its lock until it is checked, so the queue cannot pass it.
+ */
+export function queuedGoalState(database, goalId) {
+  const entry = pendingRuns(database).find((item) => item.args.goalId === goalId);
+  if (!entry) return null;
+  const ahead = activeRun(database, entry.args.projectRoot ?? null);
+  const finishedAhead = ahead?.alive === false && TERMINAL_RUN_STATES.includes(String(ahead.state));
+  return { entry, ahead: finishedAhead ? null : ahead, startsAutomatically: !ahead || finishedAhead || ahead.alive !== false };
+}
+
+/**
+ * Start queued goals that nothing live is ahead of any more. The run ahead normally starts
+ * them as it ends; this catches a host that exited first, or an older installation's run.
+ */
+export async function startUnblockedPending(database, currentServer = null) {
+  for (const next of pendingRuns(database)) {
+    const state = queuedGoalState(database, next.args.goalId);
+    if (!state || state.ahead) continue;
+    await launchBackground(currentServer ?? next.server, next.args, next.paths, { fromPending: true });
   }
 }
 

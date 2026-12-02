@@ -12,6 +12,23 @@ export function auditCheck(name, status, summary, evidence = undefined) {
   return { name, status, summary, ...(evidence === undefined ? {} : { evidence }) };
 }
 
+/**
+ * A goal accepted as complete while an earlier recorded gap was never accounted
+ * for (done, or reclassified with a reason) is a discrepancy the owner must see.
+ */
+export function completionGapCheck(goalEvents) {
+  const flags = goalEvents.filter((event) => event.kind === "completion_gap_unaccounted").map((event) => {
+    try { return JSON.parse(String(event.detail)); } catch { return null; }
+  }).filter(Boolean);
+  const accepted = flags.filter((flag) => flag.acceptedWithDiscrepancy === true);
+  if (!flags.length) return auditCheck("completion_gap", "pass", "No earlier recorded gap was left unaccounted for at completion.");
+  if (accepted.length) {
+    return auditCheck("completion_gap", "fail", `Completed although ${accepted.length} earlier recorded gap(s) were never shown done or reclassified: ${accepted.map((flag) => flag.remainingCriterion).join("; ")}`,
+      accepted.map((flag) => ({ jobId: flag.jobId, remainingCriterion: flag.remainingCriterion, recordedByJobId: flag.recordedByJobId })));
+  }
+  return auditCheck("completion_gap", "pass", `${flags.length} premature "complete" decision(s) were held for a completion check, and the gap was then accounted for.`);
+}
+
 export function gitMilestoneCheckStatus(result) {
   if (!result) return "not_exercised";
   if (result.status === "committed_and_pushed") return "pass";
@@ -126,6 +143,7 @@ export async function completionAudit(goalId, paths) {
   const completed = allEvents.filter(({ event, detail }) => event.kind === "route_step_completed" && detail?.step);
   const completionKeys = new Set(completed.map(({ job, detail }) => `${job.id}:${detail.step}`));
   const unmatched = started.filter(({ job, detail }) => !completionKeys.has(`${job.id}:${detail.step}`));
+  checks.push(completionGapCheck(snapshot.goalEvents));
   checks.push(auditCheck("product_outcome", snapshot.goal.status === "completed" ? "pass" : "fail",
     snapshot.goal.status === "completed" ? "The product task is recorded complete with durable evidence." : `The product task ended as ${snapshot.goal.status}, not complete.`,
     { lastSummary: snapshot.goal.last_summary ?? null }));

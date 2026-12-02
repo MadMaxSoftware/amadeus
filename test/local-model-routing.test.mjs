@@ -55,16 +55,21 @@ test('quality-first gives routine implementation to a qualified local model and 
   assert.equal(noLocal.reasoningEffort, 'high');
 });
 
-test('a failed local attempt escalates to the strongest subscription tier instead of repeating', () => {
+test('an unavailable local model moves sideways to the owner routine subscription tier, not up', () => {
   const retry = selectWorkRoute({ ...base, routingPolicy: 'quality-first', avoidProviders: [LOCAL], objective: 'Implement the helper function' });
   assert.equal(retry.provider, 'codex-chatgpt-signin');
-  assert.equal(retry.model, 'gpt-frontier');
+  // quality-first's routine tier is the workhorse tier; the top tier needs a model-quality failure there.
+  assert.equal(retry.model, 'gpt-workhorse');
   assert.equal(retry.taskClass, 'provider-fallback');
 });
 
-test('retry chains steer away from every model provider, including Grok and the local model', () => {
-  const history = ['grok-subscription-signin', LOCAL, 'claude-subscription-signin'].map((provider) => ({ jobStatus: 'failed', retryAuthorized: true, provider }));
-  assert.deepEqual(providersToAvoidForRetryChain(history).sort(), ['claude-subscription-signin', 'grok-subscription-signin', LOCAL].sort());
+test('retry chains steer away from any model provider that hit an outage or limit, including Grok and the local model', () => {
+  const outage = ['grok-subscription-signin', LOCAL, 'claude-subscription-signin'].map((provider) => ({ jobStatus: 'failed', retryAuthorized: true, provider,
+    failureDetail: 'HTTP 503 Service Unavailable' }));
+  assert.deepEqual(providersToAvoidForRetryChain(outage).sort(), ['claude-subscription-signin', 'grok-subscription-signin', LOCAL].sort());
+  // A failure that says nothing about the provider's availability does not steer away from it.
+  const other = outage.map((attempt) => ({ ...attempt, failureDetail: 'Worker repository is not clean' }));
+  assert.deepEqual(providersToAvoidForRetryChain(other), []);
 });
 
 // The gate open: an experimental channel with the pilot evidence, and a registry

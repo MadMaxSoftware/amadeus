@@ -13,6 +13,78 @@ function providerLabel(provider) {
         : provider ?? "unidentified provider";
 }
 
+/** Longest single line an owner-facing summary keeps before it is cut. */
+const SUMMARY_LINE_LIMIT = 240;
+/** Where an overseer finds the untrimmed text of any record. */
+export const FULL_DETAIL_HINT = "work_status with includeTechnical:true";
+
+/** True when a text looks like a multi-line error or stack trace rather than prose. */
+export function looksLikeErrorText(text) {
+  if (typeof text !== "string" || !/\r?\n/.test(text.trim())) return false;
+  return /\n\s+at\s/.test(text) || /^\s*(?:[\w.]*(?:Error|Exception)\b|Traceback\b|panic:|fatal:)/m.test(text);
+}
+
+/**
+ * The first non-empty line of a text, cut to a sane length, plus a pointer to
+ * where the full text is kept. Single short lines come back unchanged.
+ */
+export function firstLineWithPointer(text, pointer, maxLength = SUMMARY_LINE_LIMIT) {
+  if (typeof text !== "string") return text;
+  const trimmed = text.trim();
+  const lines = trimmed.split(/\r?\n/);
+  if (lines.length === 1 && trimmed.length <= maxLength) return trimmed;
+  let first = (lines.find((line) => line.trim()) ?? "").trim();
+  if (first.length > maxLength) first = `${first.slice(0, maxLength - 1)}…`;
+  return pointer ? `${first} (full text: ${pointer})` : first;
+}
+
+/** Trim a text only when it is error or stack output; ordinary prose is kept whole. */
+export function trimErrorText(text, pointer) {
+  return looksLikeErrorText(text) ? firstLineWithPointer(text, pointer) : text;
+}
+
+/** Where the full text of one goal event is kept. */
+export function goalEventPointer(event) {
+  const detail = goalEventDetail(event) ?? {};
+  const job = detail.jobId ? `, job ${detail.jobId}` : "";
+  return `goal event #${Number(event.sequence)} (${String(event.kind)}${job}); ${FULL_DETAIL_HINT}`;
+}
+
+/**
+ * Owner-facing delta of goal events: one line each, errors cut to their first
+ * line with a pointer, and consecutive repeats (same kind and same text)
+ * collapsed into one entry with a count.
+ */
+export function progressEventDelta(events) {
+  const entries = [];
+  let previous = null;
+  for (const event of events) {
+    const full = describeProgressEvent(event);
+    const at = String(event.created_at ?? "");
+    const last = entries.at(-1);
+    if (last && previous && previous.kind === String(event.kind) && previous.text === full) {
+      last.count += 1;
+      last.sequence = Number(event.sequence);
+      last.lastAt = at;
+      continue;
+    }
+    previous = { kind: String(event.kind), text: full };
+    entries.push({ sequence: Number(event.sequence), kind: String(event.kind), at,
+      summary: firstLineWithPointer(full, goalEventPointer(event)), count: 1 });
+  }
+  return entries;
+}
+
+/** One line saying where the work stands, for an overseer reading many updates. */
+export function oneLineWorkSummary(view) {
+  const label = view?.stateLabel ?? view?.state ?? "unknown";
+  const parts = [`${label}: ${firstLineWithPointer(String(view?.message ?? ""), null, 160)}`];
+  if (view?.stage && view.stage !== label) parts.push(`stage ${view.stage}`);
+  if (view?.route) parts.push(`route ${view.route}`);
+  if (view?.currentAction && !view?.done) parts.push(`now: ${firstLineWithPointer(String(view.currentAction), null, 160)}`);
+  return parts.join(" · ");
+}
+
 export function goalSummary(coordinator, goalId) {
   const goal = coordinator.getGoal(goalId);
   const job = goal.current_job_id ? coordinator.getJob(String(goal.current_job_id)) : null;
@@ -246,7 +318,21 @@ export function ownerWorkView(coordinator, goalId, includeTechnical = false) {
     pushOutcome: latestGit.pushOutcome ?? null,
     brief: latestGit.brief ?? formatMilestoneGitOwnerSummary(latestGit),
   } : null;
-  return includeTechnical ? { ...view, technicalDetails: { goal, currentJob, events: coordinator.goalEvents(goalId) } } : view;
+  if (includeTechnical) return { ...view, technicalDetails: { goal, currentJob, events: coordinator.goalEvents(goalId) } };
+  // Default view: no per-route or per-step history and no raw provider rows,
+  // and any error or stack text cut to its first line. includeTechnical has it all.
+  const pointer = FULL_DETAIL_HINT;
+  const { routingHistory: _routes, stepRoutingHistory: _steps, ...compact } = view;
+  const { providerRecords: rawProviderRecords, ...usage } = view.usage;
+  return {
+    ...compact,
+    verifiedProgress: trimErrorText(view.verifiedProgress, pointer),
+    whatRemains: trimErrorText(view.whatRemains, pointer),
+    routing: view.routing ? { ...view.routing, reason: firstLineWithPointer(view.routing.reason, pointer),
+      objective: trimErrorText(view.routing.objective, pointer) } : null,
+    usage: { ...usage, providerRecordCount: rawProviderRecords.length },
+    moreDetail: `Routing and step history, raw events and full error text: ${pointer}.`,
+  };
 }
 
 export function progressView(coordinator, goalId, paths, includeTechnical = false) {
@@ -276,8 +362,10 @@ export function progressView(coordinator, goalId, paths, includeTechnical = fals
     : null;
   const warning = stallWarning ?? (["stopped_by_problem", "checking_what_happened"].includes(view.state) ? view.message : null);
   if (stallWarning && view.state === "working") view.message = stallWarning;
-  return { ...view, goalId, stage, stateLabel, route, remaining: view.whatRemains,
+  const result = { ...view, goalId, stage, stateLabel, route, remaining: view.whatRemains,
     lastActivity: String(checkpoint.lastProgressAt ?? goal.updated_at ?? goal.created_at), ...checkpoint, warning };
+  result.summary = oneLineWorkSummary(result);
+  return result;
 }
 
 export function progressCursor(coordinator, goalId) {
@@ -315,6 +403,11 @@ export function describeProgressEvent(event) {
   if (event.kind === "usage_limit_resumed") return "The provider usage window reset; resuming the saved step.";
   const ownerDetail = goalEventDetail(event);
   if (typeof ownerDetail?.summary === "string" && ownerDetail.summary.trim()) return ownerDetail.summary.trim();
+  // Failure events carry their text as a reason, error or detail rather than a summary.
+  for (const field of ["reason", "error", "detail"]) {
+    const value = ownerDetail?.[field];
+    if (typeof value === "string" && value.trim() && !/^\s*[{[]/.test(value)) return value.trim();
+  }
   return String(event.kind).replaceAll("_", " ");
 }
 
@@ -338,7 +431,7 @@ export function progressCheckpoint(events, currentJob, maximumIdleSeconds, now =
   const possiblyStalled = currentJob?.status === "running" && idleSeconds > 0
     && ageSeconds !== null && ageSeconds >= idleSeconds;
   return {
-    currentAction: latest ? describeProgressEvent(latest) : "Preparing the first durable work checkpoint.",
+    currentAction: latest ? firstLineWithPointer(describeProgressEvent(latest), goalEventPointer(latest)) : "Preparing the first durable work checkpoint.",
     lastProgressAt,
     livenessAt,
     noProgressSeconds: ageSeconds,

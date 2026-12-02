@@ -3,7 +3,7 @@
  * Kept separate from deterministic-verifier.ts so restricted Windows sandboxes
  * can load this module via data: URLs without TypeScript stripping.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, extname, join, posix, resolve, win32 } from "node:path";
 
 const EVIDENCE_PATCH_EXCLUDES = [
@@ -136,7 +136,11 @@ function loadVerifyPolicy(policyRoot) {
 
 export function readVerifyPolicy(policyRoot) {
   const policy = loadVerifyPolicy(policyRoot);
-  if (!policy) return [];
+  return policy ? policyChecks(policy) : [];
+}
+
+/** The checks a verify policy object declares (validated the same way as the policy file). */
+export function policyChecks(policy) {
   return policy.checks.map((entry) => {
     const runner = POLICY_RUNNERS[typeof entry === "string" ? entry : entry?.runner];
     if (!runner) throw new Error(`Unsupported runner in ${VERIFY_POLICY_PATH}: use pytest, go or dotnet`);
@@ -157,6 +161,127 @@ export function verificationToolEnvironment(tool, runtimeHome) {
     DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1" };
   if (tool === "pytest") return { PYTHONDONTWRITEBYTECODE: "1" };
   return {};
+}
+
+/** Runners declared in a verify policy; each gets its own short temp folder per check. */
+export const POLICY_RUNNER_TOOLS = new Set(Object.values(POLICY_RUNNERS).map((runner) => runner.tool));
+
+/**
+ * A policy runner's check with a short, fresh temp folder: TMP, TEMP and TMPDIR point at
+ * `directory` on every OS, and pytest also gets `--basetemp=<directory>/pt` unless the
+ * policy already sets --basetemp. Pytest's default base (`<temp>/pytest-of-<user>/pytest-<n>`)
+ * under a sandbox's deep temp folder otherwise breaks Windows path limits before any edit.
+ * Other checks are returned unchanged.
+ * @returns {{ check: any, environment: Record<string, string> }}
+ */
+export function withShortTemp(check, directory) {
+  if (!POLICY_RUNNER_TOOLS.has(check?.tool)) return { check, environment: {} };
+  const environment = { TMP: directory, TEMP: directory, TMPDIR: directory };
+  if (check.tool !== "pytest" || check.args.some((argument) => /^--basetemp(?:=|$)/.test(String(argument)))) {
+    return { check, environment };
+  }
+  return { check: { ...check, args: [...check.args, `--basetemp=${join(directory, "pt")}`] }, environment };
+}
+
+const NPM_DEFAULT_TEST = /no test specified/i;
+const SETUP_SKIP_DIRECTORIES = new Set(["node_modules", "bin", "obj", "dist", "build", "vendor", "packages"]);
+
+function readText(path) {
+  try { return readFileSync(path, "utf8"); } catch { return null; }
+}
+
+/** A .NET solution or project file at the root or up to three folders down, skipping dependency and output folders. */
+function findDotnetProject(root, depth = 0) {
+  let entries;
+  try { entries = readdirSync(root, { withFileTypes: true }); } catch { return null; }
+  const own = entries.find((entry) => entry.isFile() && /\.(?:sln|csproj|fsproj|vbproj)$/i.test(entry.name));
+  if (own) return own.name;
+  if (depth >= 3) return null;
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith(".") || SETUP_SKIP_DIRECTORIES.has(entry.name.toLowerCase())) continue;
+    const found = findDotnetProject(join(root, entry.name), depth + 1);
+    if (found) return `${entry.name}/${found}`;
+  }
+  return null;
+}
+
+/**
+ * Test setups Amadeus can run in a project, with the file that shows each one:
+ * pytest (pytest.ini, pyproject.toml [tool.pytest...], setup.cfg [tool:pytest], tox.ini [pytest]),
+ * Go (go.mod), .NET (*.sln / *.csproj) and npm (a real `test` script, not npm's placeholder).
+ * @returns {Array<{ setup: "pytest" | "go" | "dotnet" | "npm", evidence: string }>}
+ */
+export function detectTestSetups(projectRoot) {
+  const setups = [];
+  const pytestEvidence = existsSync(join(projectRoot, "pytest.ini")) ? "pytest.ini"
+    : /^\s*\[tool\.pytest(?:\.[^\]]*)?\]/m.test(readText(join(projectRoot, "pyproject.toml")) ?? "") ? "pyproject.toml"
+      : /^\s*\[tool:pytest\]/m.test(readText(join(projectRoot, "setup.cfg")) ?? "") ? "setup.cfg"
+        : /^\s*\[pytest\]/m.test(readText(join(projectRoot, "tox.ini")) ?? "") ? "tox.ini" : null;
+  if (pytestEvidence) setups.push({ setup: "pytest", evidence: pytestEvidence });
+  if (existsSync(join(projectRoot, "go.mod"))) setups.push({ setup: "go", evidence: "go.mod" });
+  const dotnet = findDotnetProject(projectRoot);
+  if (dotnet) setups.push({ setup: "dotnet", evidence: dotnet });
+  let pkg = null;
+  try { pkg = JSON.parse(readText(join(projectRoot, "package.json")) ?? "null"); } catch { pkg = null; }
+  const testScript = pkg?.scripts?.test;
+  if (typeof testScript === "string" && testScript.trim() && !NPM_DEFAULT_TEST.test(testScript)) {
+    setups.push({ setup: "npm", evidence: "package.json" });
+  }
+  return setups;
+}
+
+/** True when the project already declares test commands (.amadeus/verify.json or package.json coordinator.verify). */
+export function verifyPolicyDeclared(projectRoot) {
+  if (existsSync(join(projectRoot, ...VERIFY_POLICY_PATH.split("/")))) return true;
+  try {
+    const verify = JSON.parse(readText(join(projectRoot, "package.json")) ?? "null")?.coordinator?.verify;
+    return Array.isArray(verify) && verify.length > 0;
+  } catch { return false; }
+}
+
+/**
+ * The verify policy Amadeus would suggest for a project that declares none, as the exact
+ * JSON it would write: Python, Go and .NET go in .amadeus/verify.json; npm uses
+ * package.json `coordinator.verify`. Null when a policy is declared or no setup is found.
+ * Nothing is written: declaring a policy stays the owner's choice.
+ */
+export function suggestVerifyPolicy(projectRoot) {
+  if (verifyPolicyDeclared(projectRoot)) return null;
+  const setups = detectTestSetups(projectRoot);
+  if (!setups.length) return null;
+  const runners = setups.map((item) => item.setup).filter((setup) => setup !== "npm");
+  const files = [];
+  if (runners.length) files.push({ path: VERIFY_POLICY_PATH, json: { schemaVersion: 1, checks: runners } });
+  if (setups.some((item) => item.setup === "npm")) files.push({ path: "package.json", merge: { coordinator: { verify: ["test"] } } });
+  return { setups, files };
+}
+
+/** The checks a suggested policy would run in `workspace`. */
+export function suggestedPolicyChecks(suggestion, workspace) {
+  const checks = [];
+  for (const file of suggestion?.files ?? []) {
+    if (file.json) checks.push(...policyChecks(file.json));
+    if (file.merge) {
+      const scripts = JSON.parse(readText(join(workspace, "package.json")) ?? "{}")?.scripts ?? {};
+      for (const name of file.merge.coordinator.verify) {
+        if (typeof scripts[name] === "string") checks.push(npmScriptCheck(workspace, name, scripts[name]));
+      }
+    }
+  }
+  return checks.map((check) => ({ ...check, kind: "project-tests" }));
+}
+
+/** One plain sentence on a suggested policy and its dry run, for the verification receipt. */
+export function suggestionSummary(suggestion, dryRun) {
+  const found = suggestion.setups.map((item) => `${item.setup} (${item.evidence})`).join(", ");
+  const files = suggestion.files.map((file) => `${file.path} ${JSON.stringify(file.json ?? file.merge)}`).join(" and ");
+  const head = `No test policy is declared. Amadeus found ${found} and suggests ${files}.`;
+  if (!dryRun) return `${head} It was not dry-run.`;
+  if (dryRun.passed) return `${head} It passed a dry run on the unchanged project, so declaring it would let project tests gate future patches.`;
+  const failed = dryRun.checks.find((check) => !check.passed);
+  const how = failed ? `${failed.command}${failed.exitCode !== null && failed.exitCode !== undefined ? ` exited ${failed.exitCode}` : " could not run"}`
+    : "no check could run";
+  return `${head} It failed a dry run on the unchanged project before any edit (${how}), so it was not applied and does not block patches.`;
 }
 
 const LANGUAGES = [
