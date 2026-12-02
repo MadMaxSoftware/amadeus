@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { spawn, spawnSync } from "node:child_process";
@@ -9,7 +9,7 @@ import { terminateWorkerTree, WORKER_PROCESS_GROUP } from "./worker-process.ts";
 import { WORKER_RUNTIME_DIRECTORY, workerRuntimeLayout } from "./worker-runtime-layout.ts";
 import { isolationSecurityStateBinding } from "./isolation-security-state.ts";
 import { developerToolEnvironment, workerGitEnvironment } from "./worker-environment.ts";
-import { jobFilesystemPolicy } from "./worker-tool-paths.ts";
+import { findOnPath, jobFilesystemPolicy, type ToolPathDependencies } from "./worker-tool-paths.ts";
 import { WINDOWS_WORKER_NODE_OPTIONS } from "./codex-adapter.ts";
 import { assertWorkspaceOutsideProject, assertNoWorkspaceReparsePoints, containedLaunch, isWithin, normalizeProjectScope as normalizeSharedProjectScope, normalizeWritableWorkspacePaths as normalizeSharedWritablePaths, workspacePermissionEntries, writableParentChain as sharedWritableParentChain } from "./worker-sandbox.ts";
 import { containedEnvelopeCore, containedSecurityBoundaryPaths, containedWriteReceiptChecks } from "./worker-receipts.ts";
@@ -272,7 +272,25 @@ export function buildCursorEnvironment(config: CursorAdapterConfig, configuratio
   // the same rule Codex workers use (WINDOWS_WORKER_NODE_OPTIONS).
   environment.NODE_OPTIONS = [`--require=${resolve(config.pathVerifierShim)}`,
     ...(process.platform === "win32" ? [WINDOWS_WORKER_NODE_OPTIONS] : [])].join(" ");
+  if (process.platform === "win32") {
+    const shell = cursorWindowsShell(environment);
+    if (shell) environment.SHELL = shell; else delete environment.SHELL;
+  }
   return environment;
+}
+
+/**
+ * The shell a Cursor worker runs commands in on Windows: PowerShell, the job
+ * shell Amadeus grants there (declaredJobTools). Cursor takes its shell from
+ * SHELL and otherwise picks Git Bash when installed, but Git Bash cannot start
+ * inside the MXC sandbox (found live: every command failed with 0xC0000142,
+ * while PowerShell, cmd and git started).
+ */
+export function cursorWindowsShell(environment: NodeJS.ProcessEnv, deps: ToolPathDependencies = {}): string | null {
+  const systemRoot = environment.SystemRoot ?? environment.SYSTEMROOT;
+  const lookup = { ...deps, environment, platform: "win32" as const };
+  return findOnPath("pwsh", lookup) ?? findOnPath("powershell", lookup)
+    ?? (systemRoot ? win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe") : null);
 }
 
 export function buildCursorContainmentLaunch(

@@ -11,7 +11,9 @@ import { join, win32 } from 'node:path';
 import { declaredJobTools, findOnPath, jobToolReadPaths, toolInstallFolder } from '../src/worker-tool-paths.ts';
 import { machinePublicPaths, outsideProbeTargets, grantedPaths } from '../src/isolation-outside-probe.mjs';
 import { amadeusCursorFolders, cursorSandboxSignInConfirmed, cursorSandboxSignInRefusal, cursorSignedIn, detectCursor, recordCursorSandboxSignIn } from '../src/cursor-detection.ts';
-import { amadeusOwnedCursorSignInFolder } from '../src/cursor-adapter.ts';
+import { amadeusOwnedCursorSignInFolder, cursorWindowsShell } from '../src/cursor-adapter.ts';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { workerGitEnvironment } from '../src/worker-environment.ts';
 import { refreshClaudeSignIn } from '../src/claude-adapter.ts';
 import { workerRuntimeStagingRoot, stageWorkerFolder } from '../src/portable-runtime.ts';
@@ -157,6 +159,21 @@ test('Cursor workers get Amadeus\'s own sign-in folder, never the owner\'s, on a
   assert.equal(amadeusOwnedCursorSignInFolder({ authenticationFile: join(folders.containedAppData, 'auth.json'),
     containedAppData: folders.containedAppData }), null, 'never the whole contained APPDATA');
   assert.match(amadeusCursorFolders('/srv/state', 'linux').authenticationFile.replaceAll('\\', '/'), /\/srv\/state\/providers\/cursor\/appdata\/cursor\/auth\.json$/);
+});
+
+test('Cursor workers on Windows run commands in PowerShell, never Git Bash, on any machine', { skip: windowsOnly }, () => {
+  const machine = fakeMachine(['D:\\Tools\\PS7\\pwsh.exe', 'E:\\OS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', 'D:\\Git\\bin\\bash.exe']);
+  const lookup = { isFile: machine.isFile };
+  assert.equal(cursorWindowsShell({ PATH: 'D:\\Git\\bin;D:\\Tools\\PS7', SystemRoot: 'E:\\OS' }, lookup), 'D:\\Tools\\PS7\\pwsh.exe');
+  assert.equal(cursorWindowsShell({ PATH: 'D:\\Git\\bin', SystemRoot: 'E:\\OS' }, lookup), 'E:\\OS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+  assert.equal(cursorWindowsShell({ PATH: 'D:\\Git\\bin' }, lookup), null, 'no guessed drive or folder');
+});
+
+test('the Cursor path shim keeps realpathSync.native, which Cursor checks before every write', () => {
+  const shim = fileURLToPath(new URL('../src/cursor-path-verifier-shim.cjs', import.meta.url));
+  const result = spawnSync(process.execPath, ['-e', `require(${JSON.stringify(shim)}); const fs = require("node:fs");
+    process.stdout.write(typeof fs.realpathSync.native + " " + (fs.realpathSync.native(process.cwd()) === fs.realpathSync(process.cwd())));`], { encoding: 'utf8' });
+  assert.equal(result.stdout, 'function true', result.stderr);
 });
 
 test('worker Git uses no user settings and trusts only its own workspace', () => {
