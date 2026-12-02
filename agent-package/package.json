@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "amadeus",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "host": "codex",
   "assets": [
     ".codex-plugin/plugin.json",

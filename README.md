@@ -194,17 +194,16 @@ Claude Code upgrade command.
 
 ## Current release
 
-Version **0.4.5** runs every worker under one default-deny sandbox:
-- a worker can read only its own copy of the project, its provider's program
-  and sign-in file, and the tools its job needs; everything else is denied,
-  whatever it is called;
-- the isolation check now proves that whatever exists around the worker is
-  unreadable, instead of checking a fixed list of folders;
-- Cursor is found from its own command line, and is refused with a plain
-  reason when its sign-in cannot be reached inside the sandbox.
+Version **0.4.6** makes Cursor work inside the default-deny sandbox:
+- Cursor signs in once for Amadeus (`node scripts/cursor-sign-in.mjs` in the
+  plugin folder), kept apart from your own Cursor sign-in, and takes work only
+  after it confirms the sign-in from inside the sandbox;
+- Cursor jobs can edit files and run commands (in PowerShell on Windows)
+  inside the fence;
+- a sandboxed Cursor command that runs too long is stopped completely.
 
-Full notes: [docs/RELEASE_NOTES_0.4.5.md](docs/RELEASE_NOTES_0.4.5.md).
-Previous release: [docs/RELEASE_NOTES_0.4.4.md](docs/RELEASE_NOTES_0.4.4.md).
+Full notes: [docs/RELEASE_NOTES_0.4.6.md](docs/RELEASE_NOTES_0.4.6.md).
+Previous release: [docs/RELEASE_NOTES_0.4.5.md](docs/RELEASE_NOTES_0.4.5.md).
 
 ## License
 
