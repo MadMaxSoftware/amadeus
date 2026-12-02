@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
+  cursorSignedInInSandbox,
   parseCursorResult,
   runCursorImplementation,
   type CursorAdapterConfig,
@@ -13,6 +14,8 @@ import { extractLeadingJsonObject, parseGoalDecision, type GoalDecision } from "
 import { captureWorkerPatch, seedWorkspaceWithPatch } from "./worker-patch.ts";
 import { prepareWorkspaceIsolationAcceptance } from "./workspace-isolation-acceptance.ts";
 import { prepareWorkspaceRuntimeRoot, WORKER_RUNTIME_DIRECTORY } from "./worker-runtime-layout.ts";
+import { CURSOR_SANDBOX_SIGN_IN_REASON, portableCursorConfig, recordCursorSandboxSignIn } from "./cursor-detection.ts";
+import { portableWorkerConfig } from "./portable-runtime.ts";
 
 export type CursorProgress = {
   phase: "analysis" | "command" | "edit" | "reporting";
@@ -157,6 +160,12 @@ export class CursorWorkerDriver implements WorkerDriver {
 
   async run(context: WorkerContext): Promise<WorkerResult> {
     let config = JSON.parse(readFileSync(this.paths.config, "utf8")) as CursorAdapterConfig;
+    // Development goals need no prepared Cursor configuration: derive it from the
+    // installed, signed-in Cursor agent CLI and the same project scope as Codex.
+    if (config.developmentMode && !(typeof config.executable === "string" && isAbsolute(config.executable) && existsSync(config.executable))) {
+      const codex = portableWorkerConfig({}, config.deniedSourceRoot);
+      config = portableCursorConfig(config, { stateRoot: dirname(resolve(this.paths.artifactRoot)), codex }) as CursorAdapterConfig;
+    }
     const workspaceId = `${context.jobId}-a${context.attempt}`;
     const { workspace } = materializeWorkspace({
       manifestPath: this.paths.manifest,
@@ -164,6 +173,12 @@ export class CursorWorkerDriver implements WorkerDriver {
       workspaceId,
     });
     config = { ...config, runtimeConfigurationRoot: prepareWorkspaceRuntimeRoot(workspace) };
+    // Cursor must be signed in from inside the sandbox; otherwise it cannot run isolated and is refused.
+    const signInCheck = join(config.runtimeConfigurationRoot, `${workspaceId}.sign-in-check`);
+    const signedIn = cursorSignedInInSandbox(config, workspace, signInCheck);
+    rmSync(signInCheck, { recursive: true, force: true });
+    recordCursorSandboxSignIn(dirname(resolve(this.paths.artifactRoot)), basename(dirname(config.executable)), signedIn);
+    if (!signedIn) throw new DefiniteWorkerFailure(CURSOR_SANDBOX_SIGN_IN_REASON);
     const jobConfigDirectory = resolve(join(config.runtimeConfigurationRoot, `${workspaceId}.cursor-config`));
     mkdirSync(this.paths.artifactRoot, { recursive: true });
     const resultArtifactPath = resolve(join(this.paths.artifactRoot, `${workspaceId}.cursor-result.jsonl`));

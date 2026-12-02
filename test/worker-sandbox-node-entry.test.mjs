@@ -88,7 +88,8 @@ test('live MXC worker sandbox runs `node <workspace script>` without widening si
   const before = run('');
   if (/sandbox.*(?:unavailable|not supported)|requires the elevated/i.test(before.stderr)) return t.skip('MXC sandbox unavailable on this host');
   assert.notEqual(before.status, 0, 'default Node entry resolution must still hit the denied parent');
-  assert.match(before.stderr, /EPERM: operation not permitted, lstat '[^']*\.amadeus-worker-workspaces/);
+  // Default deny: every folder above the workspace is unlistable, so Node's walk fails at the first one it checks.
+  assert.match(before.stderr, /EPERM: operation not permitted, lstat '[^']*'/);
 
   const after = run(codexModelWorkerEnvironmentOverrides('win32').NODE_OPTIONS);
   assert.equal(after.status, 0, after.stderr);

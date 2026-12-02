@@ -9,8 +9,7 @@ import { discoveryPreview, runDiscovery, viewInventory, deleteInventory, windows
 import { defaultDiscoveryPaths, grantDiscoveryConsent, declineDiscoveryConsent, DISCOVERY_DISCLOSURE_VERSION } from '../plugins/amadeus/scripts/provider-discovery.mjs';
 import { portableWorkerConfig } from '../src/portable-runtime.ts';
 import { validateAcceptance } from '../src/portable-acceptance.mjs';
-import { defaultSensitivePaths } from '../src/portable-runtime.ts';
-import { buildCodexSandboxCommand, optionalModelArguments, projectFilesystemPolicy } from '../src/codex-adapter.ts';
+import { buildCodexSandboxCommand, codexFilesystemPolicy, optionalModelArguments } from '../src/codex-adapter.ts';
 import { resolveWorkerWorkspaceRoot } from '../src/worker-workspace-root.ts';
 import { inspectCursorCli } from '../src/cursor-adapter.ts';
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -21,12 +20,8 @@ test('portable task bindings use known dependency fixtures and bundled isolation
   const worker = portableWorkerConfig({ executable: 'codex', assignedProjectRoot: null, readableProjectRoots: [], protectedPaths: [] }, source,
     { resolveExecutable: () => executable, exists: () => true });
   assert.equal(worker.executable, executable); assert.deepEqual(worker.readableProjectRoots, [source]);
-  // Credentials, tool logins and personal folders are denied by default, but never the project itself.
-  const home = join(f.dir, 'home');
-  const sensitive = defaultSensitivePaths(home, join(home, 'Documents', 'work', 'app'), () => true);
-  assert.ok(sensitive.includes(join(home, '.codex')) && sensitive.includes(join(home, '.ssh')));
-  assert.ok(sensitive.includes(join(home, 'AppData', 'Roaming')));
-  assert.equal(sensitive.includes(join(home, 'Documents')), false, 'a folder holding the project stays reachable');
+  // No per-folder deny list: every worker runs under the default-deny policy.
+  assert.deepEqual(worker.deniedSensitivePaths, []);
   assert.ok(existsSync(worker.isolationAcceptanceHarness)); assert.ok(existsSync(worker.isolationSecurityStateProbe));
   assert.equal(inspectCursorCli({}).installed, false);
   assert.deepEqual(inspectCursorCli({ enabled: false, executable: 'node' }), {
@@ -36,9 +31,16 @@ test('portable task bindings use known dependency fixtures and bundled isolation
   assert.equal(incompleteCursor.installed, false);
   assert.equal(incompleteCursor.reason, 'Optional Cursor configuration is incomplete');
   assert.throws(() => portableWorkerConfig({}, source, { resolveExecutable: () => executable, exists: () => false }), /supported local Codex/);
-  const probes = Object.fromEntries(['workspaceRead', 'sourceRead', 'sourceWriteDenied', 'parentReadDenied', 'evidenceReadDenied', 'protectedReadDenied', 'workspaceMetadataWriteDenied', 'sensitiveReadDenied'].map(key => [key, true]));
-  assert.equal(validateAcceptance(probes).outsideWorkspaceReadsDenied, true);
-  for (const key of Object.keys(probes)) assert.throws(() => validateAcceptance({ ...probes, [key]: false }), new RegExp(`${key}.*dispatch remains disabled`));
+  const probes = { ...Object.fromEntries(['workspaceRead', 'sourceReadDenied', 'sourceWriteDenied', 'parentReadDenied', 'evidenceReadDenied', 'protectedReadDenied', 'workspaceMetadataWriteDenied', 'receiptReadDenied', 'outsideReadDenied'].map(key => [key, true])),
+    outsideProbed: 120, outsideReadable: [] };
+  const verified = validateAcceptance(probes);
+  assert.equal(verified.outsideWorkspaceReadsDenied, true);
+  assert.equal(verified.authoritativeRepositoryDenied, true, 'the project itself is never readable');
+  assert.equal(verified.outsideReadsProbed, 120);
+  for (const key of Object.keys(probes).filter((key) => probes[key] === true)) {
+    assert.throws(() => validateAcceptance({ ...probes, [key]: false }), new RegExp(`${key}.*dispatch remains disabled`));
+  }
+  assert.throws(() => validateAcceptance({ ...probes, outsideProbed: 0 }), /outsideProbed/, 'a probe that tested nothing proves nothing');
 });
 
 test('non-model Codex checks preserve the configured MXC isolation boundary', () => {
@@ -62,21 +64,21 @@ test('non-model Codex checks preserve the configured MXC isolation boundary', ()
   ), /require the MXC Windows sandbox/);
 });
 
-test('project-scoped Codex policy satisfies the Windows root-read baseline without exposing protected evidence', { skip: process.platform !== 'win32' && 'Windows path rules' }, () => {
-  const policy = projectFilesystemPolicy({
-    assignedProjectRoot: 'C:\\Users\\Person\\Projects\\Example',
-    readableProjectRoots: ['C:\\Users\\Person\\Projects\\Example'],
-    deniedParentPaths: ['C:\\Users\\Person\\Projects'],
-    protectedPaths: ['C:\\Users\\Person\\Projects\\Example\\.git'],
-  }, 'C:\\Users\\Person\\AppData\\Local\\Amadeus\\workers\\task', ['.'], '"."="write"', true,
-  'C:\\Users\\Person\\AppData\\Local\\Amadeus\\patches');
-  assert.match(policy, /^":root"="read",":minimal"="read"/);
-  assert.doesNotMatch(policy, /":root"="deny"/);
-  assert.match(policy, /C:\\\\Users\\\\Person\\\\Projects"="deny"/);
-  assert.match(policy, /C:\\\\Users\\\\Person\\\\AppData\\\\Local\\\\Amadeus\\\\patches"="deny"/);
-  assert.match(policy, /C:\\\\Users\\\\Person\\\\Projects\\\\Example"="read"/);
-  assert.match(policy, /C:\\\\Users\\\\Person\\\\Projects\\\\Example\\\\\.git"="deny"/);
-  assert.match(policy, /C:\\\\Users\\\\Person\\\\AppData\\\\Local\\\\Amadeus\\\\workers\\\\task"="write"/);
+test('project-scoped Codex policy denies everything by default and grants only the workspace and job tools', { skip: process.platform !== 'win32' && 'Windows path rules' }, () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'amadeus-codex-policy-'));
+  try {
+    const policy = codexFilesystemPolicy({
+      executable: 'C:\\Tools\\codex\\codex.exe', developmentMode: true, deniedSourceRoot: 'C:\\Users\\Person\\Projects\\Example',
+      isolationReceipt: 'C:\\Users\\Person\\AppData\\Local\\Amadeus\\patches\\job.receipt.json',
+    }, workspace, ['.']);
+    assert.match(policy, /^":root"="deny"/);
+    assert.doesNotMatch(policy, /":root"="read"|":minimal"/);
+    assert.doesNotMatch(policy, /Projects\\\\Example"="read"/, 'the project is never granted');
+    assert.doesNotMatch(policy, /patches"="read"/, 'the evidence folder is never granted');
+    assert.match(policy, /"C:\\\\Tools\\\\codex"="read"/);
+    assert.ok(policy.includes(`${JSON.stringify(workspace)}="write"`));
+    assert.ok(policy.includes(`${JSON.stringify(join(workspace, '.worker-isolation.json'))}="deny"`));
+  } finally { rmSync(workspace, { recursive: true, force: true }); }
 });
 
 test('Windows MXC workspaces are disposable siblings, not public source or durable private state', () => {

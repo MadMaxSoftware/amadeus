@@ -7,9 +7,12 @@ import { verifyWorkspace } from "./worker-isolation.ts";
 import { terminateWorkerTree, WORKER_PROCESS_GROUP } from "./worker-process.ts";
 import { WORKER_RUNTIME_DIRECTORY, workerRuntimeLayout } from "./worker-runtime-layout.ts";
 import { isolationSecurityStateBinding } from "./isolation-security-state.ts";
-import { assertNoWorkspaceReparsePoints, containedLaunch, denyByDefaultFilesystemPolicy, developmentFilesystemPolicy, normalizeProjectScope as normalizeSharedProjectScope, normalizeWritableWorkspacePaths as normalizeSharedWritablePaths, workspacePermissionEntries, writableParentChain as sharedWritableParentChain } from "./worker-sandbox.ts";
+import { jobFilesystemPolicy } from "./worker-tool-paths.ts";
+import { WINDOWS_WORKER_NODE_OPTIONS } from "./codex-adapter.ts";
+import { WORKER_PROVIDERS } from "./worker-providers.ts";
+import { assertNoWorkspaceReparsePoints, containedLaunch, normalizeProjectScope as normalizeSharedProjectScope, normalizeWritableWorkspacePaths as normalizeSharedWritablePaths, workspacePermissionEntries, writableParentChain as sharedWritableParentChain } from "./worker-sandbox.ts";
 import { containedEnvelopeCore, containedSecurityBoundaryPaths, containedWriteReceiptChecks } from "./worker-receipts.ts";
-import { processPlumbingEnvironment } from "./worker-environment.ts";
+import { processPlumbingEnvironment, workerGitEnvironment } from "./worker-environment.ts";
 
 export type ClaudeAdapterConfig = {
   schemaVersion: 1;
@@ -302,6 +305,10 @@ export function buildClaudeEnvironment(
     HOMEPATH: containedHomePath,
     LOCALAPPDATA: join(containedProfile, "AppData", "Local"),
     NODE_COMPILE_CACHE: resolve(resolvedConfigurationDirectory, "node-cache"),
+    // Node commands the worker runs must not walk the denied folders above them
+    // (the same rule Codex workers use).
+    ...(process.platform === "win32" ? { NODE_OPTIONS: WINDOWS_WORKER_NODE_OPTIONS } : {}),
+    ...(workspace ? workerGitEnvironment(resolve(workspace)) : {}),
     TEMP: temporaryDirectory,
     TMP: temporaryDirectory,
     TMPDIR: temporaryDirectory,
@@ -322,6 +329,12 @@ export function buildClaudeInvocation(config: ClaudeAdapterConfig, workspace: st
   return args;
 }
 
+/** The sign-in files (only) a Claude-style worker may read from its provider's folder. */
+export function claudeCredentialFiles(config: Pick<ClaudeAdapterConfig, "cli" | "configurationDirectory">): string[] {
+  return (WORKER_PROVIDERS.find((provider) => provider.cli === (config.cli ?? "claude"))?.credentialFiles ?? [])
+    .map((name) => join(resolve(config.configurationDirectory), name)).filter((path) => existsSync(path));
+}
+
 export function buildClaudeContainmentLaunch(
   config: ClaudeAdapterConfig,
   workspace: string,
@@ -331,25 +344,18 @@ export function buildClaudeContainmentLaunch(
 ): { executable: string; args: string[]; cwd: string } {
   const cwd = assertSafeConfig(config, workspace);
   const writablePaths = writableWorkspacePaths.length > 0 ? normalizeSharedWritablePaths(writableWorkspacePaths, { label: "Claude", required: true }) : [];
-  const deniedRoot = resolve(config.deniedSourceRoot);
   const runtimeWrite = runtimeWritableDirectory ? resolve(runtimeWritableDirectory) : null;
   const runtimePermissions = workerRuntimeLayout(config.runtimeConfigurationRoot, runtimeWrite ?? undefined);
-  const metadataAccess = config.developmentMode ? "read" : "deny";
-  const workspacePermissions = workspacePermissionEntries(writablePaths, metadataAccess);
-  const projectScope = normalizeSharedProjectScope(config, { label: "Claude", deniedPaths: "outside-projects" });
-  const absoluteWorkspaceWrites = [...new Set(writablePaths.map((path) => resolve(cwd, path)))];
+  // Validates the scope when one is configured; the policy itself grants none of it.
+  normalizeSharedProjectScope(config, { label: "Claude", deniedPaths: "outside-projects" });
   const launcherReadPaths = (config.executableArguments ?? [])
     .filter((value) => isAbsolute(value) && existsSync(value))
     .flatMap((path) => [resolve(path), dirname(resolve(path))]);
-  const processReadPaths = [dirname(config.executable), ...launcherReadPaths, config.containedAppData, config.configurationDirectory,
-    config.userInfoShim, config.pathVerifierShim];
-  const filesystem = !projectScope
-    ? `":root"="read",":workspace_roots"={${workspacePermissions}},${JSON.stringify(deniedRoot)}="${config.developmentMode ? "read" : "deny"}"${runtimePermissions}`
-    : config.developmentMode && !config.readOnlyOnly
-      // The same development policy as Codex workers (see worker-sandbox.ts).
-      ? developmentFilesystemPolicy({ scope: projectScope, workspace: cwd, writablePaths, metadataAccess, processReadPaths, runtimePermissions,
-        extraDenies: config.writeIsolationReceipt && isAbsolute(config.writeIsolationReceipt) ? [dirname(resolve(config.writeIsolationReceipt))] : [] })
-      : denyByDefaultFilesystemPolicy({ scope: projectScope, workspacePermissions, absoluteWorkspaceWrites, runtimePermissions, processReadPaths });
+  const filesystem = jobFilesystemPolicy({ workspace: cwd, writablePaths, gitAccess: config.developmentMode && !config.readOnlyOnly ? "read" : "deny",
+    providerReadPaths: [dirname(config.executable), ...launcherReadPaths, config.containedAppData, ...claudeCredentialFiles(config),
+      config.userInfoShim, config.pathVerifierShim],
+    deniedSourceRoot: config.deniedSourceRoot, runtimePermissions,
+    evidenceRoot: config.writeIsolationReceipt && isAbsolute(config.writeIsolationReceipt) ? dirname(resolve(config.writeIsolationReceipt)) : null });
   return containedLaunch({ containmentExecutable: config.containmentExecutable, sandbox: config.containmentWindowsSandbox,
     profile: config.containmentProfile, description: "Claude contained worker", filesystem, networkEnabled: true,
     cwd, executable: config.executable, executableArguments: config.executableArguments, args: workerArgs });
@@ -432,8 +438,7 @@ function readClaudeExecutableVersion(config: ClaudeAdapterConfig): string {
 }
 
 function validatedWriteIsolationReceipt(config: ClaudeAdapterConfig, workspace: string): ClaudeWriteIsolationReceipt | undefined {
-  // Development workers may read the registered project, the workspace .git and
-  // its receipt (as Codex development workers do); every write stays denied.
+  // Development workers may read their own workspace's Git snapshot; nothing else outside the workspace.
   const development = config.developmentMode === true;
   if (!config.writeIsolationVerified || !config.writeIsolationReceipt || !isAbsolute(config.writeIsolationReceipt)) {
     throw new Error("Claude write isolation receipt is required before dispatch");
@@ -447,10 +452,11 @@ function validatedWriteIsolationReceipt(config: ClaudeAdapterConfig, workspace: 
   const checks: Array<[string, boolean]> = [
     ...containedWriteReceiptChecks({ receipt, config, workspace, executableVersion, adapterPath: claudeAdapterPath,
       envelopeSha256: claudeIsolationEnvelopeSha256(config, workspace), expectedWritablePaths: expectedPaths, scoped, securityState, sha256File }),
-    // Claude-style only: development workers may read the project, .git and the receipt; writes stay denied.
-    ["authoritative repository probe", receipt.authoritativeRepositoryDenied === !development],
+    // Every worker: the authoritative project and the isolation receipt are unreadable. A development
+    // worker may read (never write) its own workspace's one-commit Git snapshot.
+    ["authoritative repository probe", receipt.authoritativeRepositoryDenied === true],
     ["git probe", development ? receipt.gitHistoryWritesDenied === true : receipt.gitHistoryDenied === true],
-    ["isolation receipt probe", development ? receipt.isolationReceiptWritesDenied === true : receipt.isolationReceiptDenied === true],
+    ["isolation receipt probe", receipt.isolationReceiptDenied === true && receipt.isolationReceiptWritesDenied === true],
     ["API billing", receipt.apiKeyAuthenticationAllowed === false], ["credential copying", receipt.credentialsCopied === false],
     ["authentication directory probe", receipt.authenticationDirectoryReadAllowed === true],
   ];
@@ -625,6 +631,36 @@ export function parseClaudeResult(jsonl: string): ClaudeResultReceipt {
   }
   if (results.length !== 1) throw new Error(`Expected exactly one successful Claude result event; found ${results.length}`);
   return results[0];
+}
+
+/**
+ * Let Claude Code refresh its own sign-in on the host before a job. A contained
+ * worker may read its sign-in file but never rewrite it, so an access token
+ * that expired since the CLI last ran would fail the job inside the sandbox.
+ * `claude auth status` makes no model call; it renews the token the same way
+ * the CLI does at start-up and reports whether the account is signed in.
+ * Returns false only when the CLI itself says it is signed out; null when the
+ * answer is unknown (another Claude-style CLI, or no parsable reply).
+ */
+export function refreshClaudeSignIn(config: Pick<ClaudeAdapterConfig, "cli" | "executable" | "executableArguments" | "configurationDirectory">,
+  sourceEnvironment: NodeJS.ProcessEnv = process.env): { signedIn: boolean | null; detail: string } {
+  if ((config.cli ?? "claude") !== "claude") return { signedIn: null, detail: "Sign-in refresh applies to Claude Code only" };
+  const environment: NodeJS.ProcessEnv = { ...processPlumbingEnvironment(sourceEnvironment), CI: "1",
+    CLAUDE_CONFIG_DIR: resolve(config.configurationDirectory) };
+  for (const name of ["USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "USERNAME",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"]) {
+    if (sourceEnvironment[name] !== undefined) environment[name] = sourceEnvironment[name];
+  }
+  const result = spawnSync(config.executable, [...(config.executableArguments ?? []), "auth", "status"], {
+    encoding: "utf8", shell: false, windowsHide: true, timeout: 60_000, env: environment,
+  });
+  try {
+    const status = JSON.parse(String(result.stdout ?? "").trim());
+    if (typeof status?.loggedIn === "boolean") {
+      return { signedIn: status.loggedIn, detail: status.loggedIn ? "Claude Code reports it is signed in" : "Claude Code reports it is signed out" };
+    }
+  } catch { /* fall through */ }
+  return { signedIn: null, detail: result.error?.message ?? "Claude Code did not report its sign-in state" };
 }
 
 export function inspectClaudeCli(config: Partial<ClaudeAdapterConfig> & { executable?: string }): Record<string, unknown> {

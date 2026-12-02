@@ -74,3 +74,19 @@ export function developerToolEnvironment(source: NodeJS.ProcessEnv = process.env
 function pick(source: NodeJS.ProcessEnv, names: readonly string[]): NodeJS.ProcessEnv {
   return Object.fromEntries(names.filter((name) => source[name] !== undefined).map((name) => [name, source[name]]));
 }
+
+/**
+ * Git settings for a worker's commands. Inside the default-deny sandbox the
+ * user's own Git configuration is unreadable, and the workspace is owned by
+ * the user rather than the sandbox identity, so Git would refuse it. Point
+ * Git's global settings at the null device and trust only the worker's own
+ * workspace, through Git's standard environment variables.
+ */
+export function workerGitEnvironment(workspace: string, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  const nothing = platform === "win32" ? "NUL" : "/dev/null";
+  return {
+    GIT_CONFIG_GLOBAL: nothing,
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: workspace.replaceAll("\\", "/"),
+  };
+}

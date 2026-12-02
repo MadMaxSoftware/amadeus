@@ -21,6 +21,7 @@ import { LEGACY_DEFAULT_CODEX_MODEL, readModelCatalog } from "./model-catalog.ts
 import { inspectCursorCli } from "./cursor-adapter.ts";
 import { inspectClaudeCli } from "./claude-adapter.ts";
 import { findClaudeExecutable, findGrokExecutable, grokSignedIn } from "./portable-runtime.ts";
+import { checkCursorSandboxSignIn, cursorSandboxSignInKnown, cursorSandboxSignInRefusal, detectCursor } from "./cursor-detection.ts";
 import { isSubscriptionModelProvider, providerAllowed, workerProvider, type SubscriptionModelProvider } from "./worker-providers.ts";
 import { resolveCodexExecutable } from "./codex-adapter.ts";
 import { commitVerifiedMilestone } from "./milestone-git.ts";
@@ -353,7 +354,7 @@ function main(): Promise<void> {
                 ? { provider: descriptor.provider, model: normalizeRouteModel(descriptor.model, "pinned"), reasoningEffort: descriptor.reasoningEffort } : null;
               const launcherIndex = (cursorConfig.executableArguments ?? []).indexOf("-File");
               const cursorStatus = inspectCursorCli(cursorConfig);
-              const cursorInstalled = existsSync(cursorConfig.executable)
+              const configuredCursor = existsSync(cursorConfig.executable)
                 && (launcherIndex < 0 || existsSync(cursorConfig.executableArguments[launcherIndex + 1]))
                 && existsSync(cursorConfig.containmentExecutable)
                 && cursorStatus.installed === true && cursorStatus.statusExitCode === 0;
@@ -372,6 +373,19 @@ function main(): Promise<void> {
               const portableClaude = worker.developmentMode === true && claudeConfig.apiKeyAuthenticationAllowed !== true
                 && Boolean(findClaudeExecutable()) && codexInstalled;
               const claudeInstalled = configuredClaude || portableClaude;
+              // Like Claude, a development worker needs no separate Cursor setup: a
+              // signed-in Cursor agent CLI plus the Codex CLI (which provides the
+              // sandbox) is enough. The CLI itself reports its install and sign-in.
+              const detectedCursor = !configuredCursor && worker.developmentMode === true && codexInstalled ? detectCursor() : null;
+              // First time this Cursor version is seen: ask it, inside a real sandbox, whether its sign-in is reachable there.
+              if (detectedCursor?.install && detectedCursor.signedIn && !cursorSandboxSignInKnown(stateRoot, detectedCursor.install.version)) {
+                try { await checkCursorSandboxSignIn(stateRoot, detectedCursor.install.version); }
+                catch { /* unanswered: the driver asks again before any Cursor job */ }
+              }
+              // A Cursor version whose sign-in proved unreachable inside the sandbox stays refused (re-checked weekly or on update).
+              const sandboxRefusal = detectedCursor?.install ? cursorSandboxSignInRefusal(stateRoot, detectedCursor.install.version) : null;
+              const cursorDetection = detectedCursor && sandboxRefusal ? { ...detectedCursor, signedIn: false, reason: sandboxRefusal } : detectedCursor;
+              const cursorInstalled = configuredCursor || Boolean(cursorDetection?.install && cursorDetection.signedIn);
               // Grok Build is not yet verified live, so it also needs the owner's opt-in
               // ("enabledProviders": ["grok-subscription-signin"]) and a subscription sign-in.
               const grokInstalled = worker.developmentMode === true && codexInstalled
@@ -419,6 +433,7 @@ function main(): Promise<void> {
                 && /^(?:(?:all\s+)?(?:tests?|build|lint|checks?|type[ -]?checks?)\s+(?:pass(?:es)?|succeeds?)|exit code 0)[.!]?$/i.test(String(goal.success_criteria).trim());
               coordinator.recordAuditNote(String(job.id), "route_selected", JSON.stringify({ ...route,
                 objective, installedProviders, limitedProviders, catalogFetchedAt: catalog.fetchedAt, catalogSource, allowanceComparison: "unavailable",
+                cursorAvailability: cursorInstalled ? "available" : cursorDetection?.reason ?? (worker.developmentMode === true ? "Cursor is not configured" : "Cursor runs only as a development worker"),
                 providerAvailability: "local-catalog-and-executable-not-live-auth-check" }));
               coordinator.recordAuditNote(String(job.id), "route_plan_created", JSON.stringify({
                 ...plan, objective, catalogFetchedAt: catalog.fetchedAt, catalogSource,

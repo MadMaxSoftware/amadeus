@@ -180,61 +180,77 @@ export function assertWorkspaceOutsideProject(workspace: string, deniedSourceRoo
 
 const entry = (path: string, access: "read" | "write" | "deny") => `,${JSON.stringify(path)}="${access}"`;
 
-/** The `:workspace_roots` table: the workspace itself, explicit writable children, and its metadata. */
-export function workspacePermissionEntries(writablePaths: string[], metadataAccess: "read" | "deny"): string {
+/**
+ * The `:workspace_roots` table: the workspace itself, explicit writable
+ * children, its own Git snapshot (`gitAccess`) and the isolation receipt, which
+ * no worker ever reads or writes.
+ */
+export function workspacePermissionEntries(writablePaths: string[], gitAccess: "read" | "deny"): string {
   return [
     `"."="${writablePaths.includes(".") ? "write" : "read"}"`,
     ...writablePaths.filter((path) => path !== ".").map((path) => `${JSON.stringify(path)}="write"`),
-    `".git"="${metadataAccess}"`,
-    `".worker-isolation.json"="${metadataAccess}"`,
+    `".git"="${gitAccess}"`,
+    `".worker-isolation.json"="deny"`,
   ].join(",");
 }
 
 /**
- * The development-worker policy every provider uses: a read baseline (the
- * Windows sandbox requires one), then the private folders, protected evidence
- * and protected project paths denied, then exact allowances for the project,
- * the worker's own process files and the workspace.
+ * What a read grant may never cover, on any machine: the user's home folder or
+ * anything above it, the folders that hold this worker's workspace (and the
+ * other jobs' workspaces beside it), and the authoritative project or the
+ * protected evidence folder, in either direction.
  */
-export function developmentFilesystemPolicy(input: {
-  scope: ProjectScope;
-  /** Folders denied in addition to the scope's own (e.g. the protected evidence folder). */
-  extraDenies?: string[];
-  /** Files and folders the worker process itself needs to read (executable, shims, sign-in). */
-  processReadPaths?: string[];
+export type GrantBoundary = { home: string; workspace: string; protectedRoots: string[] };
+
+/** Why `path` is too broad to grant a worker, or null when it is narrow enough. */
+export function broadGrantReason(path: string, boundary: GrantBoundary): string | null {
+  const target = resolve(path);
+  if (dirname(target) === target) return "it is a drive or filesystem root";
+  if (isWithin(target, resolve(boundary.home))) return "it is the home folder or a folder above it";
+  const workspace = resolve(boundary.workspace);
+  if (target.toLowerCase() !== workspace.toLowerCase() && isWithin(target, workspace)) return "it holds the worker workspace and its neighbours";
+  for (const root of boundary.protectedRoots.map((value) => resolve(value))) {
+    if (isWithin(target, root) || isWithin(root, target)) return "it overlaps the project or the protected evidence folder";
+  }
+  return null;
+}
+
+/**
+ * The one filesystem policy every worker runs under, for every provider and
+ * mode: nothing is readable by default (`:root` deny). The worker gets its own
+ * workspace copy (writes only where the job allows), its per-job runtime
+ * folder, and read access to exactly `readPaths`: the provider's own install,
+ * its sign-in files and the tools the job needs. Every read grant is checked
+ * against the boundary rule above, so a grant can never reach a user folder,
+ * the project or another job by accident.
+ *
+ * Live MXC probes showed that an explicit deny under a read-everything
+ * baseline is not enforced for folders whose access comes from inherited
+ * ACLs, so no deny list is used: the boundary is the default itself.
+ */
+export function workerFilesystemPolicy(input: {
   workspace: string;
   writablePaths: string[];
-  metadataAccess: "read" | "deny";
+  /** The workspace's own one-commit Git snapshot: readable for development workers, never writable. */
+  gitAccess: "read" | "deny";
+  readPaths: string[];
+  boundary: Omit<GrantBoundary, "workspace">;
   /** Extra entries appended verbatim (the per-job runtime layout). */
   runtimePermissions?: string;
 }): string {
   const workspaceRoot = resolve(input.workspace);
-  const denies = [...input.scope.deniedParentPaths, ...(input.scope.deniedSensitivePaths ?? []), ...(input.extraDenies ?? []).map((path) => resolve(path))]
-    .map((path) => entry(path, "deny")).join("");
-  const reads = [...input.scope.readableProjectRoots, ...(input.processReadPaths ?? []).map((path) => resolve(path))]
-    .map((path) => entry(path, "read")).join("");
-  const protectedDenies = input.scope.protectedPaths.map((path) => entry(path, "deny")).join("");
+  const boundary = { ...input.boundary, workspace: workspaceRoot };
+  const reads = [...new Map(input.readPaths.map((path) => [resolve(path).toLowerCase(), resolve(path)])).values()];
+  for (const path of reads) {
+    if (!isAbsolute(path)) throw new Error(`Worker read grant must be absolute: ${path}`);
+    const reason = broadGrantReason(path, boundary);
+    if (reason) throw new Error(`Refusing to let a worker read ${path}: ${reason}`);
+  }
+  const readEntries = reads.map((path) => entry(path, "read")).join("");
   const workspaceAccess = entry(workspaceRoot, input.writablePaths.includes(".") ? "write" : "read");
   const writes = input.writablePaths.filter((path) => path !== ".").map((path) => entry(resolve(workspaceRoot, path), "write")).join("");
-  const metadata = [".git", ".worker-isolation.json"].map((path) => entry(resolve(workspaceRoot, path), input.metadataAccess)).join("");
-  return `":root"="read",":minimal"="read"${denies}${reads}${protectedDenies}${workspaceAccess}${writes}${metadata},":workspace_roots"={${workspacePermissionEntries(input.writablePaths, input.metadataAccess)}}${input.runtimePermissions ?? ""}`;
-}
-
-/**
- * The bounded (non-development) policy for Claude-style and Cursor workers:
- * nothing is readable by default; only traversal to the project, the project
- * itself, the worker's process files and the workspace are allowed.
- */
-export function denyByDefaultFilesystemPolicy(input: {
-  scope: ProjectScope; workspacePermissions: string; absoluteWorkspaceWrites: string[]; runtimePermissions: string; processReadPaths: string[];
-}): string {
-  const traversalReads = [...new Set(input.scope.readableProjectRoots.map((path) => dirname(path)))].map((path) => entry(path, "read")).join("");
-  const parentDenies = input.scope.deniedParentPaths.map((path) => entry(path, "deny")).join("");
-  const reads = input.scope.readableProjectRoots.map((path) => entry(path, "read")).join("");
-  const denies = input.scope.protectedPaths.map((path) => entry(path, "deny")).join("");
-  const processReads = input.processReadPaths.map((path) => entry(resolve(path), "read")).join("");
-  const exactWrites = input.absoluteWorkspaceWrites.map((path) => entry(path, "write")).join("");
-  return `":root"="deny",":minimal"="read"${traversalReads}${parentDenies}${reads}${denies}${processReads},":workspace_roots"={${input.workspacePermissions}}${exactWrites}${input.runtimePermissions}`;
+  const metadata = entry(resolve(workspaceRoot, ".git"), input.gitAccess) + entry(resolve(workspaceRoot, ".worker-isolation.json"), "deny");
+  return `":root"="deny"${readEntries}${workspaceAccess}${writes}${metadata},":workspace_roots"={${workspacePermissionEntries(input.writablePaths, input.gitAccess)}}${input.runtimePermissions ?? ""}`;
 }
 
 /** Launch a worker CLI inside the Codex CLI's MXC sandbox with one named permission profile. */

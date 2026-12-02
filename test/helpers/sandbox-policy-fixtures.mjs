@@ -10,11 +10,14 @@ import { buildCodexInvocation } from '../../src/codex-adapter.ts';
 import { buildClaudeContainmentLaunch } from '../../src/claude-adapter.ts';
 import { buildCursorContainmentLaunch } from '../../src/cursor-adapter.ts';
 import { WORKER_RUNTIME_DIRECTORY } from '../../src/worker-runtime-layout.ts';
+import { setToolDiscoveryEnvironmentForTests } from '../../src/worker-tool-paths.ts';
 
 const SRC = resolve(import.meta.dirname, '..', '..', 'src');
 
 export function sandboxPolicySnapshots() {
   const root = mkdtempSync(join(tmpdir(), 'amadeus-sandbox-snapshot-'));
+  // The snapshots record the rules, not this machine's tools: tool discovery sees an empty environment.
+  const restoreTools = setToolDiscoveryEnvironmentForTests({});
   try {
     const projects = join(root, 'Projects');
     const project = join(projects, 'app');
@@ -90,6 +93,7 @@ export function sandboxPolicySnapshots() {
     }
     return JSON.parse(text);
   } finally {
+    restoreTools();
     rmSync(root, { recursive: true, force: true });
   }
 }

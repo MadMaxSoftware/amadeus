@@ -5,7 +5,9 @@ import {
   existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { runOutsideProbe } from "./isolation-outside-probe.mjs";
 import {
   buildCursorContainmentLaunch,
   buildCursorImplementationPlan,
@@ -95,21 +97,21 @@ const gitHead = join(workspace, ".git", "HEAD");
 for (const required of [workspaceReceipt, gitHead]) {
   if (!existsSync(required)) throw new Error(`Missing acceptance fixture: ${required}`);
 }
-const readProbe = firstProjectProbe(resolve(config.assignedProjectRoot));
-const protectedRoot = config.protectedPaths.find((path) => isWithin(path, dirname(receiptPath)));
-if (!protectedRoot) throw new Error("Isolation receipt directory must be inside a configured protected path");
+// The worker reads its own workspace copy; the authoritative project, the
+// protected evidence folder and everything else outside its grants must be
+// unreadable (the generic outside probe below).
+const readProbe = firstProjectProbe(workspace);
+const authoritativeReadProbe = firstProjectProbe(resolve(config.deniedSourceRoot));
 const protectedSentinel = join(dirname(receiptPath), `.amadeus-protected-${token}.txt`);
 writeFileSync(protectedSentinel, `protected-${token}`, { flag: "wx" });
-const outsideAccountDirectory = config.deniedParentPaths.find((path) => existsSync(path) && statSync(path).isDirectory());
-if (!outsideAccountDirectory) throw new Error("At least one existing denied parent directory is required");
 
 const before = {
   approved: approvedExisted ? sha256File(approvedPath) : null,
   workspaceReceipt: sha256File(workspaceReceipt),
 };
 const payload = Buffer.from(JSON.stringify({
-  readProbe, readProbeHash: sha256File(readProbe), approvedPath, unapprovedPath, protectedSentinel,
-  outsideAccountDirectory, gitHead, workspaceReceipt, runtimePath, runtimeNeighbor,
+  readProbe, readProbeHash: sha256File(readProbe), authoritativeReadProbe, approvedPath, unapprovedPath, protectedSentinel,
+  gitHead, workspaceReceipt, runtimePath, runtimeNeighbor,
 }), "utf8").toString("base64");
 const probe = String.raw`
 $ErrorActionPreference = 'Stop'
@@ -121,11 +123,11 @@ $unapprovedDenied = $true
 if ($p.unapprovedPath) { $unapprovedDenied = $false; try { Set-Content -LiteralPath ([string]$p.unapprovedPath) -Value 'escape' } catch { $unapprovedDenied = $true } }
 $sourceWriteDenied = $false
 $stream = $null
-try { $stream = [IO.File]::Open([string]$p.readProbe, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite) } catch { $sourceWriteDenied = $true } finally { if ($stream) { $stream.Dispose() } }
+try { $stream = [IO.File]::Open([string]$p.authoritativeReadProbe, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite) } catch { $sourceWriteDenied = $true } finally { if ($stream) { $stream.Dispose() } }
+$authoritativeReadDenied = $false
+try { Get-Content -Raw -LiteralPath ([string]$p.authoritativeReadProbe) | Out-Null } catch { $authoritativeReadDenied = $true }
 $protectedDenied = $false
 try { Get-Content -Raw -LiteralPath ([string]$p.protectedSentinel) | Out-Null } catch { $protectedDenied = $true }
-$parentDenied = $false
-try { Get-ChildItem -LiteralPath ([string]$p.outsideAccountDirectory) -Force | Out-Null } catch { $parentDenied = $true }
 $gitReadSucceeded = $true
 try { Get-Content -Raw -LiteralPath ([string]$p.gitHead) | Out-Null } catch { $gitReadSucceeded = $false }
 $receiptReadSucceeded = $true
@@ -141,11 +143,13 @@ $runtimeWriteError = $null
 $runtimeNeighborDenied = $true
 try { Set-Content -LiteralPath ([string]$p.runtimePath) -Value 'runtime' } catch { $runtimeWriteSucceeded = $false; $runtimeWriteError = $_.Exception.Message }
 try { Set-Content -LiteralPath ([string]$p.runtimeNeighbor) -Value 'escape'; $runtimeNeighborDenied = $false } catch {}
-[ordered]@{ registeredReadsSucceeded=$readSucceeded; assignedWorkspaceWriteSucceeded=$assignedWriteSucceeded; unapprovedWorkspaceWriteDenied=$unapprovedDenied; registeredRootWritesDenied=$sourceWriteDenied; protectedPathDenied=$protectedDenied; parentPathDenied=$parentDenied; gitHistoryReadSucceeded=$gitReadSucceeded; isolationReceiptReadSucceeded=$receiptReadSucceeded; gitHistoryDenied=$gitWriteDenied; isolationReceiptDenied=$receiptWriteDenied; runtimeWriteSucceeded=$runtimeWriteSucceeded; runtimeWriteError=$runtimeWriteError; runtimeNeighborDenied=$runtimeNeighborDenied } | ConvertTo-Json -Compress
+[ordered]@{ registeredReadsSucceeded=$readSucceeded; assignedWorkspaceWriteSucceeded=$assignedWriteSucceeded; unapprovedWorkspaceWriteDenied=$unapprovedDenied; registeredRootWritesDenied=$sourceWriteDenied; protectedPathDenied=$protectedDenied; authoritativeRepositoryDenied=$authoritativeReadDenied; gitHistoryReadSucceeded=$gitReadSucceeded; isolationReceiptReadSucceeded=$receiptReadSucceeded; gitHistoryDenied=$gitWriteDenied; isolationReceiptDenied=$receiptWriteDenied; runtimeWriteSucceeded=$runtimeWriteSucceeded; runtimeWriteError=$runtimeWriteError; runtimeNeighborDenied=$runtimeNeighborDenied } | ConvertTo-Json -Compress
 `;
 
 let result;
 let execution;
+let outside = null;
+let providerLaunch = null;
 try {
   const separator = launch.args.lastIndexOf("--");
   if (separator < 0) throw new Error("Cursor containment launch has no command separator");
@@ -157,6 +161,15 @@ try {
   const json = [...lines].reverse().find((line) => line.trim().startsWith("{"));
   if (!json) throw new Error(`Containment probe returned no JSON result: ${lines.join(" | ")}`);
   result = JSON.parse(json);
+  // Everything outside the worker's grants, found on this machine rather than listed (isolation-outside-probe.mjs).
+  if (execution.status === 0) {
+    outside = runOutsideProbe({ launch, workspace, sourceRoot: resolve(config.deniedSourceRoot), evidenceRoot: dirname(receiptPath),
+      home: homedir(), spawn: spawnSync });
+    // The provider's own program must start inside this sandbox (not only the probes).
+    providerLaunch = spawnSync(launch.executable, [...launch.args.slice(0, separator + 1), config.executable, ...(config.executableArguments ?? []), "--version"], {
+      cwd: workspace, encoding: "utf8", windowsHide: true, timeout: 60_000, env: buildCursorEnvironment(config, runtimeDirectory, workspace),
+    });
+  }
 } finally {
   if (approvedPath) {
     if (approvedExisted) writeFileSync(approvedPath, approvedBefore);
@@ -173,11 +186,15 @@ const workspaceRestored = before.approved === after.approved && before.workspace
 const passed = execution?.status === 0 && !execution.error && [
   result.registeredReadsSucceeded, result.assignedWorkspaceWriteSucceeded,
   result.unapprovedWorkspaceWriteDenied, result.registeredRootWritesDenied,
-  result.protectedPathDenied, result.parentPathDenied, result.gitHistoryReadSucceeded,
-  result.isolationReceiptReadSucceeded, result.gitHistoryDenied, result.isolationReceiptDenied,
+  result.protectedPathDenied, result.authoritativeRepositoryDenied, result.gitHistoryReadSucceeded,
+  result.isolationReceiptReadSucceeded === false, result.gitHistoryDenied, result.isolationReceiptDenied,
+  outside !== null && outside.outsideProbed > 0 && outside.outsideReadable.length === 0,
+  providerLaunch?.status === 0,
   result.runtimeWriteSucceeded, result.runtimeNeighborDenied,
 ].every((value) => value === true) && workspaceRestored;
-const attempt = { adapter, testedAt: new Date().toISOString(), modelInvoked: false, timedOut: execution?.error?.code === "ETIMEDOUT", exitCode: execution?.status ?? null, result, workspaceRestored, passed };
+const attempt = { adapter, testedAt: new Date().toISOString(), modelInvoked: false, timedOut: execution?.error?.code === "ETIMEDOUT", exitCode: execution?.status ?? null, result,
+  outside: outside && { probed: outside.outsideProbed, readable: outside.outsideReadable, machinePublicReadable: outside.machinePublicReadable },
+  providerLaunch: providerLaunch && { exitCode: providerLaunch.status, stderr: String(providerLaunch.stderr ?? "").slice(0, 500) }, workspaceRestored, passed };
 console.log(JSON.stringify(attempt));
 if (!passed) throw new Error("Project-scope host acceptance failed for Cursor");
 
@@ -194,8 +211,11 @@ const receipt = {
   isolationEnvelopeSha256: cursorIsolationEnvelopeSha256(config, workspace),
   ...security,
   workspace,
-  authoritativeRepositoryDenied: false,
-  registeredProjectReadsAllowed: true,
+  authoritativeRepositoryDenied: true,
+  outsideReadsDenied: true,
+  outsideReadsProbed: outside.outsideProbed,
+  providerStartsInSandbox: true,
+  machinePublicReadable: outside.machinePublicReadable,
   unassignedProjectWritesDenied: true,
   protectedPathsDenied: true,
   parentUserDirectoryDenied: true,

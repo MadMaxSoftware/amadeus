@@ -38,7 +38,8 @@ try {
   config = prepareWorkspaceIsolationAcceptance({ adapter: "codex", config, workspace, artifactRoot: artifacts, workspaceId: "probe-a1" });
   const receipt = JSON.parse(readFileSync(config.isolationReceipt, "utf8"));
   buildCodexInvocation(config, workspace, "probe");
-  console.log(JSON.stringify({ ok: true, modelInvoked: false, sensitiveLocationsDenied: config.deniedSensitivePaths.length,
+  console.log(JSON.stringify({ ok: true, modelInvoked: false, outsideReadsProbed: receipt.outsideReadsProbed,
+    machinePublicReadable: receipt.machinePublicReadable,
     outsideWorkspaceReadsDenied: receipt.outsideWorkspaceReadsDenied, protectedEvidenceDenied: receipt.protectedEvidenceDenied,
     commandNetworkEnabled: receipt.commandNetworkEnabled }));
 } catch (error) {

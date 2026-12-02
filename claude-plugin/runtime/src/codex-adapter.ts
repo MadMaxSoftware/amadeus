@@ -9,8 +9,10 @@ import { verifyWorkspace } from "./worker-isolation.ts";
 import { terminateWorkerTree, WORKER_PROCESS_GROUP } from "./worker-process.ts";
 import { isolationSecurityStateBinding } from "./isolation-security-state.ts";
 import { resolveMaximumIdleSeconds } from "./worker-timeouts.ts";
-import { developerToolEnvironment } from "./worker-environment.ts";
-import { assertWorkspaceOutsideProject, developmentFilesystemPolicy, normalizeProjectScope as normalizeSharedProjectScope, normalizeWritableWorkspacePaths, stableWorkspaceChildren, writableParentChain, type ProjectScope } from "./worker-sandbox.ts";
+import { developerToolEnvironment, workerGitEnvironment } from "./worker-environment.ts";
+import { assertWorkspaceOutsideProject, normalizeProjectScope as normalizeSharedProjectScope, normalizeWritableWorkspacePaths, stableWorkspaceChildren, writableParentChain } from "./worker-sandbox.ts";
+import { jobFilesystemPolicy } from "./worker-tool-paths.ts";
+import { WORKER_RUNTIME_DIRECTORY } from "./worker-runtime-layout.ts";
 
 export type CodexAdapterConfig = {
   executable?: string;
@@ -113,6 +115,10 @@ export type CodexIsolationReceipt = {
   permissionDefinitionSha256: string;
   authoritativeRepositoryDenied: boolean;
   outsideWorkspaceReadsDenied: true;
+  /** The generic probe found nothing outside the worker's grants readable. */
+  outsideReadsDenied?: true;
+  /** How many outside paths the generic probe tried. */
+  outsideReadsProbed?: number;
   protectedEvidenceDenied: true;
   registeredProjectReadsAllowed?: true;
   unassignedProjectWritesDenied?: true;
@@ -170,14 +176,17 @@ function resolveConfiguredCodexExecutable(config: CodexAdapterConfig): string {
   return resolve(config.executable);
 }
 
-export function projectFilesystemPolicy(scope: ProjectScope, workspace: string, writablePaths: string[], _workspacePermissions: string,
-  developmentMode: boolean, protectedEvidenceRoot: string): string {
-  if (!isAbsolute(protectedEvidenceRoot)) throw new Error("Codex protected evidence root must be absolute");
-  // Current elevated Windows sandboxes require an effective root-read baseline.
-  // Preserve Amadeus's narrower boundary with explicit parent, evidence, and
-  // protected-path denies, followed by exact project/workspace allowances.
-  return developmentFilesystemPolicy({ scope, extraDenies: [protectedEvidenceRoot], workspace, writablePaths,
-    metadataAccess: developmentMode ? "read" : "deny" });
+/**
+ * The Codex worker's filesystem rules: the shared default-deny policy (see
+ * worker-sandbox.ts). The worker reads its own workspace copy, the Codex
+ * install and the tools the job needs; the project, the evidence folder and
+ * every user folder stay unreadable because nothing grants them.
+ */
+export function codexFilesystemPolicy(config: CodexAdapterConfig, workspace: string, writablePaths: string[]): string {
+  return jobFilesystemPolicy({ workspace, writablePaths, gitAccess: config.developmentMode ? "read" : "deny",
+    providerReadPaths: config.executable && isAbsolute(config.executable) ? [dirname(resolve(config.executable))] : [],
+    deniedSourceRoot: config.deniedSourceRoot,
+    evidenceRoot: config.isolationReceipt && isAbsolute(config.isolationReceipt) ? dirname(resolve(config.isolationReceipt)) : null });
 }
 
 export function buildCodexInvocation(
@@ -195,22 +204,12 @@ export function buildCodexInvocation(
   verifyWorkspace(workspace, { allowWorkingChanges: options.allowWorkingChanges });
   const writablePaths = normalizeWritableWorkspacePaths(config.writableWorkspacePaths);
   const projectScope = normalizeSharedProjectScope(config, { label: "Codex", deniedPaths: "ancestors" });
-  const scopedMetadataPermission = config.developmentMode ? "read" : "deny";
-  const scopedWorkspacePermissions = `"."="${writablePaths.includes(".") ? "write" : "read"}"${writablePaths.filter((p) => p !== ".").map((p) => `,${JSON.stringify(p)}="write"`).join("")},".git"="${scopedMetadataPermission}",".worker-isolation.json"="${scopedMetadataPermission}"`;
   if (projectScope && (!config.isolationReceipt || !isAbsolute(config.isolationReceipt))) {
     throw new Error("Codex project scope requires an absolute isolation receipt path so protected evidence can be denied");
   }
-  const scopedFilesystem = projectScope
-    ? projectFilesystemPolicy(projectScope, resolvedWorkspace, writablePaths, scopedWorkspacePermissions,
-      config.developmentMode === true, dirname(resolve(config.isolationReceipt!)))
-    : null;
-  const permissionDefinition = scopedFilesystem
-    ? `{description="Amadeus development workspace read; task workspace bounded write",filesystem={${scopedFilesystem}},network={enabled=${config.developmentMode === true && config.commandNetworkEnabled === true}}}`
-    : config.developmentMode
-    ? `{description="Amadeus development workspace",filesystem={":root"="read",":workspace_roots"={"."="${writablePaths.includes(".") ? "write" : "read"}"${writablePaths.filter((p) => p !== ".").map((p) => `,${JSON.stringify(p)}="write"`).join("")},".git"="read",".worker-isolation.json"="read"},${JSON.stringify(deniedSourceRoot)}="read"},network={enabled=${config.commandNetworkEnabled === true}}}`
-    : writablePaths.length === 0
-    ? `{description="Amadeus isolated read-only worker",extends=":read-only",filesystem={${JSON.stringify(deniedSourceRoot)}="deny"},network={enabled=false}}`
-    : `{description="Amadeus isolated bounded-write worker",filesystem={":root"="read",":workspace_roots"={"."="read",${writablePaths.map((path) => `${JSON.stringify(path)}="write"`).join(",")}},${JSON.stringify(deniedSourceRoot)}="deny"},network={enabled=false}}`;
+  const filesystem = codexFilesystemPolicy(config, resolvedWorkspace, writablePaths);
+  const networkEnabled = config.developmentMode === true && config.commandNetworkEnabled === true;
+  const permissionDefinition = `{description="Amadeus worker: own workspace and job tools only, everything else denied",filesystem={${filesystem}},network={enabled=${networkEnabled}}}`;
   return [
     "exec",
     "--ephemeral",
@@ -345,11 +344,11 @@ function validatedCodexIsolationReceipt(config: CodexAdapterConfig, workspace: s
     permissionDefinitionSha256: receipt.permissionDefinitionSha256,
   };
   if (receipt.schemaVersion !== 1 || JSON.stringify(actualBinding) !== JSON.stringify(expected)
-    || (expected.assignedProjectRoot ? receipt.authoritativeRepositoryDenied !== false : receipt.authoritativeRepositoryDenied !== true)
+    || receipt.authoritativeRepositoryDenied !== true
     || receipt.outsideWorkspaceReadsDenied !== true
     || receipt.protectedEvidenceDenied !== true
-    || expected.assignedProjectRoot && (receipt.registeredProjectReadsAllowed !== true
-      || receipt.unassignedProjectWritesDenied !== true || receipt.protectedPathsDenied !== true
+    || receipt.outsideReadsDenied !== true || !(Number(receipt.outsideReadsProbed) > 0)
+    || expected.assignedProjectRoot && (receipt.unassignedProjectWritesDenied !== true || receipt.protectedPathsDenied !== true
       || receipt.parentUserDirectoryDenied !== true)) {
     throw new Error("Codex isolation receipt is stale or scoped to a different executable, adapter, harness, workspace, or permission envelope; rerun the approved non-model host acceptance");
   }
@@ -359,7 +358,7 @@ function validatedCodexIsolationReceipt(config: CodexAdapterConfig, workspace: s
 export function runCodex(config: CodexAdapterConfig, workspace: string, objective: string, estimatedCredits: number) {
   assertDispatchAllowed(config, estimatedCredits, workspace);
   const args = buildCodexInvocation(config, workspace, objective);
-  const environment = isolatedWorkerEnvironment();
+  const environment = isolatedWorkerEnvironment(workerGitEnvironment(resolve(workspace)));
   const result = spawnSync(resolveConfiguredCodexExecutable(config), args, {
     cwd: resolve(workspace),
     env: environment,
@@ -401,10 +400,14 @@ export function isolatedWorkerEnvironment(overrides: NodeJS.ProcessEnv = {}): No
  */
 export const WINDOWS_WORKER_NODE_OPTIONS = "--preserve-symlinks-main --preserve-symlinks";
 
-export function codexModelWorkerEnvironmentOverrides(platform = process.platform): NodeJS.ProcessEnv {
+export function codexModelWorkerEnvironmentOverrides(platform = process.platform, workspace?: string): NodeJS.ProcessEnv {
+  // The host temp folder is outside the sandbox; a development worker gets its
+  // own temp folder inside its workspace's ignored runtime folder instead.
+  const temporary = workspace ? join(resolve(workspace), WORKER_RUNTIME_DIRECTORY, "tmp") : null;
+  const temp = temporary && existsSync(temporary) ? { TEMP: temporary, TMP: temporary, TMPDIR: temporary } : {};
   // Replace (not extend) host NODE_OPTIONS: host-injected --require hooks live
   // outside the workspace and are themselves unreadable inside the sandbox.
-  return platform === "win32" ? { NODE_OPTIONS: WINDOWS_WORKER_NODE_OPTIONS } : {};
+  return { ...temp, ...(platform === "win32" ? { NODE_OPTIONS: WINDOWS_WORKER_NODE_OPTIONS } : {}) };
 }
 
 export async function runCodexAsync(
@@ -423,7 +426,7 @@ export async function runCodexAsync(
   const localHome = config.localModelEndpoint ? mkdtempSync(join(tmpdir(), "amadeus-local-codex-home-")) : null;
   try {
     return await runWorkerCommand(resolveConfiguredCodexExecutable(config), args, workspace, config.maximumRuntimeSeconds,
-      signal, { ...codexModelWorkerEnvironmentOverrides(), ...(localHome ? { CODEX_HOME: localHome } : {}) },
+      signal, { ...codexModelWorkerEnvironmentOverrides(process.platform, workspace), ...(localHome ? { CODEX_HOME: localHome } : {}) },
       resolveMaximumIdleSeconds(config), onStdoutLine);
   } finally {
     if (localHome) rmSync(localHome, { recursive: true, force: true });
@@ -434,7 +437,7 @@ export async function runCodexAsync(
 export async function runWorkerCommand(executable: string, args: string[], workspace: string, maximumRuntimeSeconds: number,
   signal?: AbortSignal, environmentOverrides: NodeJS.ProcessEnv = {}, maximumIdleSeconds = 0,
   onStdoutLine?: (line: string) => boolean | void): Promise<{ exitCode: number | null; signal: NodeJS.Signals | null; timedOut: boolean; timeoutKind?: "wall-clock" | "idle"; stdout: string; stderr: string; error?: string }> {
-  const environment = isolatedWorkerEnvironment(environmentOverrides);
+  const environment = isolatedWorkerEnvironment({ ...workerGitEnvironment(resolve(workspace)), ...environmentOverrides });
   return await new Promise((resolveResult) => {
     const child = spawn(resolveWorkerExecutable(executable, environment), args, { cwd: resolve(workspace), env: environment, shell: false, stdio: ["ignore", "pipe", "pipe"], detached: WORKER_PROCESS_GROUP });
     let stdout = "";

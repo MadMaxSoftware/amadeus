@@ -204,7 +204,7 @@ test("supervisor source no longer embeds nested host coordinator/scripts authori
   assert.match(supervisor, /assignedProjectRoot:\s*stage\.manifestValidation\.sourceRoot/);
   const adapter = readFileSync(join(workerRoot, "plugins", "amadeus", "runtime", "src", "codex-adapter.ts"), "utf8");
   assert.doesNotMatch(adapter, /Max development account/);
-  assert.match(adapter, /Amadeus development workspace/);
+  assert.match(adapter, /Amadeus worker: own workspace and job tools only/);
 });
 
 test("clean-machine portability: packaged runtime resolves without private setup env", () => {

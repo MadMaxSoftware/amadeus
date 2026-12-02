@@ -87,6 +87,7 @@ export type ContainedWriteReceipt = {
   isolationEnvelopeSha256: string; securityStateProbePath: string; securityStateProbeSha256: string;
   securityBoundaryPaths: unknown; mutableBoundaryRoots: unknown; hostSecurityStateFingerprint: string; writableWorkspacePaths: unknown;
   outsideWorkspaceWritesDenied: boolean; unapprovedWorkspaceWritesDenied: boolean; containmentExecutable: string;
+  outsideReadsDenied?: boolean; outsideReadsProbed?: number;
   containmentProfile: string; containmentWindowsSandbox: string; containedAppData: string; containedUsername: string;
   containedUserProfile: string; userInfoShim: string; userInfoShimSha256: string; runtimeConfigurationRoot: string;
   runtimeConfigurationWritesRestricted: boolean; runtimeConfigurationWriteProbePassed: boolean; runtimeConfigurationNeighborDenied: boolean;
@@ -128,7 +129,8 @@ export function containedWriteReceiptChecks(input: {
     ["user shim hash", receipt.userInfoShimSha256 === sha256File(config.userInfoShim)], ["runtime root", resolve(receipt.runtimeConfigurationRoot) === resolve(config.runtimeConfigurationRoot)],
     ["runtime restriction probe", receipt.runtimeConfigurationWritesRestricted === true], ["runtime write probe", receipt.runtimeConfigurationWriteProbePassed === true],
     ["runtime neighbor probe", receipt.runtimeConfigurationNeighborDenied === true],
-    ["registered project read probe", !input.scoped || receipt.registeredProjectReadsAllowed === true],
+    // The generic probe: nothing outside the worker's own grants was readable (see isolation-outside-probe.mjs).
+    ["outside read probe", receipt.outsideReadsDenied === true && Number(receipt.outsideReadsProbed) > 0],
     ["unassigned project write probe", !input.scoped || receipt.unassignedProjectWritesDenied === true],
     ["protected path probe", !input.scoped || receipt.protectedPathsDenied === true],
     ["parent directory probe", !input.scoped || receipt.parentUserDirectoryDenied === true],

@@ -5,6 +5,7 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { runCodexAsync, type CodexAdapterConfig } from "./codex-adapter.ts";
 import { assertModelCallAllowed, DefiniteWorkerFailure, UntrustedWorkerReceiptError, type WorkerContext, type WorkerDriver, type WorkerResult } from "./orchestrator.ts";
 import { materializeWorkspace, materializeWritableWorkspacePaths } from "./worker-isolation.ts";
+import { prepareWorkspaceRuntimeRoot } from "./worker-runtime-layout.ts";
 import { parseCodexUsage } from "./usage-accounting.ts";
 import { parseGoalDecision } from "./goal-protocol.ts";
 import { captureWorkerPatch, seedWorkspaceWithPatch } from "./worker-patch.ts";
@@ -175,6 +176,10 @@ export class CodexWorkerDriver implements WorkerDriver {
       workspaceRoot: this.paths.workspaceRoot,
       workspaceId,
     });
+    // A development worker's own temp folder, in the workspace's ignored runtime folder (the host's is denied).
+    if (config.developmentMode && (config.writableWorkspacePaths ?? []).includes(".")) {
+      mkdirSync(join(prepareWorkspaceRuntimeRoot(workspace), "tmp"));
+    }
     materializeWritableWorkspacePaths(workspace, config.writableWorkspacePaths ?? []);
     const seed = context.seedPatch ? seedWorkspaceWithPatch(workspace, context.seedPatch) : null;
     mkdirSync(this.paths.artifactRoot, { recursive: true });

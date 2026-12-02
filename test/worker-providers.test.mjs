@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { PROVIDER_API_KEY_VARIABLES, WORKER_PROVIDERS, providerAllowed, providerLabel, workerProvider } from '../src/worker-providers.ts';
 import { selectWorkRoute, tierModelFor } from '../src/work-routing.ts';
 import { grokDevelopmentArguments, buildClaudeEnvironment } from '../src/claude-adapter.ts';
-import { defaultSensitivePaths, findGrokExecutable, grokSignedIn, portableClaudeConfig } from '../src/portable-runtime.ts';
+import { findGrokExecutable, grokSignedIn, portableClaudeConfig, workerRuntimeStagingRoot } from '../src/portable-runtime.ts';
 import { detectUsageLimit } from '../src/provider-limits.ts';
 import { assertSubscriptionProviderDeclared } from '../src/provider-flows.ts';
 import { isCredentialVariable } from '../src/worker-environment.ts';
@@ -95,26 +95,27 @@ test('a portable Grok worker gets the same sandbox as Claude, with its own sign-
   const codex = { executable: join(root, 'codex.exe'), deniedSourceRoot: project, assignedProjectRoot: project,
     readableProjectRoots: [project], deniedParentPaths: [root], protectedPaths: [join(project, '.git')],
     deniedSensitivePaths: [grokSignIn, claudeSignIn], isolationSecurityStateProbe: join(root, 'probe.ps1') };
+  process.env.AMADEUS_WORKER_RUNTIME_ROOT = join(root, 'worker-runtimes');
+  t.after(() => { delete process.env.AMADEUS_WORKER_RUNTIME_ROOT; });
   const config = portableClaudeConfig({ cli: 'grok', developmentMode: true, writableWorkspacePaths: ['.'] }, project,
     { stateRoot, claudeExecutable: install, codex });
   assert.equal(config.cli, 'grok');
   assert.equal(config.outputFormat, 'streaming-messages-json');
   assert.equal(config.configurationDirectory, grokSignIn);
-  assert.ok(config.executable.startsWith(stateRoot) && config.executable.includes('grok-build'));
+  assert.ok(config.executable.startsWith(workerRuntimeStagingRoot(stateRoot)) && config.executable.includes('grok-build'));
   assert.equal(readFileSync(config.executable, 'utf8'), 'fake-grok-binary');
-  assert.ok(config.deniedParentPaths.includes(claudeSignIn), 'a Grok worker cannot read the Claude sign-in');
-  assert.ok(!config.deniedParentPaths.includes(grokSignIn), 'a Grok worker keeps its own sign-in');
+  // No list of private folders: the worker runs under default deny and is granted only its own sign-in files.
+  assert.ok(!config.deniedParentPaths.includes(claudeSignIn) && !config.deniedParentPaths.includes(grokSignIn));
   assert.equal(config.apiKeyAuthenticationAllowed, false);
   const environment = buildClaudeEnvironment({ ...config, containedUserProfile: join(root, 'profile') }, config.configurationDirectory);
   assert.equal(environment.GROK_HOME, grokSignIn);
   assert.equal(environment.XAI_API_KEY, undefined);
 });
 
-test('every provider sign-in folder is private to other workers, and Grok is a declared data flow', () => {
-  const home = join(tmpdir(), 'sensitive-home');
-  const present = (path) => ['.codex', '.claude', '.grok'].some((folder) => path === join(home, folder));
-  const denied = defaultSensitivePaths(home, join(home, 'Projects', 'app'), present);
-  for (const folder of ['.codex', '.claude', '.grok']) assert.ok(denied.includes(join(home, folder)), folder);
+test('every provider may read only its own sign-in files, never its sign-in folder, and Grok is a declared data flow', () => {
+  for (const provider of WORKER_PROVIDERS) {
+    for (const name of provider.credentialFiles) assert.ok(!/[\\/]/.test(name) && name !== '..' && name !== '.', `${provider.id}: ${name} is a file inside its own folder`);
+  }
   const flows = join(import.meta.dirname, '..', 'agent-package', 'privacy-flows.json');
   for (const provider of WORKER_PROVIDERS) assert.doesNotThrow(() => assertSubscriptionProviderDeclared(provider.id, flows));
 });

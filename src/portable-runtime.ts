@@ -1,43 +1,10 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { resolveCodexExecutable } from './codex-adapter.ts';
 import { PROVIDER_SIGN_IN_FOLDERS, WORKER_PROVIDERS } from './worker-providers.ts';
-
-/** Home-folder locations a development worker never needs: credentials, tool logins, browser profiles and personal documents. */
-const SENSITIVE_HOME_PATHS = [
-  '.ssh', '.aws', '.azure', '.gnupg', '.docker', '.kube', '.config', '.cursor',
-  // Every AI provider's sign-in folder; a worker is given back only its own.
-  ...PROVIDER_SIGN_IN_FOLDERS,
-  '.git-credentials', '.npmrc', '.netrc', '.pypirc',
-  join('AppData', 'Roaming'), join('AppData', 'Local', 'Google'), join('AppData', 'Local', 'Microsoft', 'Edge'),
-  join('AppData', 'Local', 'BraveSoftware'), join('AppData', 'Local', 'Mozilla'),
-  'Documents', 'Desktop', 'Downloads', 'Pictures', 'OneDrive',
-];
-
-/** Existing sensitive home paths that do not contain the project (a worker must still reach its own project). */
-export function defaultSensitivePaths(home: string, sourceRoot: string, present: (path: string) => boolean = existsSync): string[] {
-  const keep = [resolve(sourceRoot), dirname(resolve(sourceRoot))].map((path) => path.toLowerCase());
-  const candidates = SENSITIVE_HOME_PATHS.map((path) => resolve(home, path));
-  // Live MXC probes showed a deny on AppData\Roaming does not reach every
-  // application folder inside it (some carry their own ACLs), so each
-  // immediate child is denied explicitly as well.
-  const roaming = resolve(home, 'AppData', 'Roaming');
-  if (present(roaming)) {
-    try {
-      for (const entry of readdirSync(roaming, { withFileTypes: true })) {
-        // MXC's process minimum re-allows Roaming\Microsoft (Windows shell and
-        // DPAPI-protected credential stores); listing it would claim a denial
-        // the live acceptance check shows the sandbox cannot enforce.
-        if (entry.isDirectory() && entry.name.toLowerCase() !== 'microsoft') candidates.push(join(roaming, entry.name));
-      }
-    } catch { /* an unreadable Roaming folder keeps the folder-level deny only */ }
-  }
-  return candidates.filter((path) => present(path)
-    && !keep.some((root) => root === path.toLowerCase() || root.startsWith(`${path.toLowerCase()}${sep}`)));
-}
 
 const CODE_MODE_HOST = process.platform === 'win32' ? 'codex-code-mode-host.exe' : 'codex-code-mode-host';
 
@@ -81,13 +48,10 @@ export function portableWorkerConfig(config: Record<string, any>, sourceRoot: st
     readableProjectRoots: config.readableProjectRoots?.length ? config.readableProjectRoots : [source],
     deniedParentPaths: config.deniedParentPaths?.length ? config.deniedParentPaths : [dirname(source)],
     protectedPaths: config.protectedPaths?.length ? config.protectedPaths : ['.git', '.env', '.ssh', '.aws', '.codex'].map(path => join(source, path)),
-    deniedSensitivePaths: config.deniedSensitivePaths ?? defaultSensitivePaths(homedir(), source, present),
+    // No per-folder deny list: workers run under the default-deny policy (worker-sandbox.ts).
+    deniedSensitivePaths: config.deniedSensitivePaths ?? [],
     deniedSourceRoot: source,
   };
-}
-
-function executableFolder(path: string): string {
-  return dirname(resolve(path));
 }
 
 /** The signed-in Claude Code executable installed for this user, or null. */
@@ -130,18 +94,74 @@ export function grokSignedIn(environment: NodeJS.ProcessEnv = process.env, prese
 }
 
 /**
- * Copy a worker CLI executable into the Amadeus state folder. The contained
+ * Where contained workers' own programs are staged. On Windows the MXC sandbox
+ * could not start programs kept inside the per-user application-data area on
+ * a live machine (CreateProcess failed with "path not found" while the same
+ * file started from the home folder), so worker programs are staged in an
+ * Amadeus folder directly under the home folder. Every acceptance run proves
+ * the staged program starts inside the sandbox before a job is accepted.
+ */
+export function workerRuntimeStagingRoot(stateRoot: string, platform: NodeJS.Platform = process.platform, home: string = homedir(),
+  environment: NodeJS.ProcessEnv = process.env): string {
+  const override = environment.AMADEUS_WORKER_RUNTIME_ROOT?.trim();
+  if (override && isAbsolute(override)) return resolve(override);
+  return platform === 'win32' ? join(home, '.amadeus', 'worker-runtimes') : join(stateRoot, 'software-runtime-homes');
+}
+
+/**
+ * Copy a worker CLI executable into the Amadeus staging folder. The contained
  * worker may read its executable's folder; staging keeps that grant away from
  * shared folders (such as the global npm folder) that hold other tools' files.
  */
 export function stageWorkerExecutable(source: string, stateRoot: string, folder: string): string {
   const digest = createHash('sha256').update(readFileSync(source)).digest('hex');
-  const destination = join(stateRoot, 'software-runtime-homes', folder, digest.slice(0, 16), basename(source));
+  const destination = join(workerRuntimeStagingRoot(stateRoot), folder, digest.slice(0, 16), basename(source));
   if (!existsSync(destination)) {
     mkdirSync(dirname(destination), { recursive: true });
     copyFileSync(source, destination);
   }
   if (createHash('sha256').update(readFileSync(destination)).digest('hex') !== digest) throw new Error('Staged worker executable hash mismatch');
+  return destination;
+}
+
+/**
+ * Copy a worker CLI's whole runtime folder (a bundled runtime plus its scripts)
+ * into the staging folder, once per version. The copy is made beside the
+ * destination and renamed into place, and a marker records the copied files,
+ * so an interrupted copy is never used.
+ */
+export function stageWorkerFolder(source: string, stateRoot: string, folder: string, version: string): string {
+  if (!/^[A-Za-z0-9._-]+$/.test(version)) throw new Error('Unsafe worker runtime version');
+  const destination = join(workerRuntimeStagingRoot(stateRoot), folder, version);
+  const marker = join(destination, '.amadeus-staged.json');
+  const listing = (root: string) => {
+    const files: string[] = [];
+    const visit = (path: string) => {
+      for (const entry of readdirSync(path, { withFileTypes: true })) {
+        const child = join(path, entry.name);
+        if (entry.isSymbolicLink()) throw new Error(`Worker runtime contains a link: ${child}`);
+        if (entry.isDirectory()) visit(child);
+        else if (entry.isFile()) files.push(`${relative(root, child)}:${statSync(child).size}`);
+      }
+    };
+    visit(root);
+    return files.filter((item) => !item.startsWith('.amadeus-staged.json:')).sort();
+  };
+  const expected = listing(source);
+  if (existsSync(marker)) {
+    try { if (JSON.stringify(JSON.parse(readFileSync(marker, 'utf8')).files) === JSON.stringify(expected)) return destination; } catch { /* restage */ }
+    rmSync(destination, { recursive: true, force: true });
+  }
+  const temporary = `${destination}.staging-${process.pid}-${Date.now()}`;
+  mkdirSync(dirname(destination), { recursive: true });
+  cpSync(source, temporary, { recursive: true, errorOnExist: true, verbatimSymlinks: true });
+  if (JSON.stringify(listing(temporary)) !== JSON.stringify(expected)) {
+    rmSync(temporary, { recursive: true, force: true });
+    throw new Error('Staged worker runtime does not match its source');
+  }
+  writeFileSync(join(temporary, '.amadeus-staged.json'), JSON.stringify({ source, version, files: expected }) + '\n');
+  rmSync(destination, { recursive: true, force: true });
+  renameSync(temporary, destination);
   return destination;
 }
 
@@ -168,7 +188,7 @@ export function portableClaudeConfig(config: Record<string, any>, sourceRoot: st
   const source = options.claudeExecutable ?? (config.executable && isAbsolute(config.executable) && present(config.executable)
     ? config.executable : cli === 'grok' ? findGrokExecutable(options.environment, present) : findClaudeExecutable(options.environment, present));
   if (!source) throw new Error(`A signed-in ${descriptor.label} installation is required for the ${descriptor.label} route.`);
-  const executable = resolve(source).startsWith(resolve(options.stateRoot)) ? resolve(source)
+  const executable = resolve(source).toLowerCase().startsWith(resolve(workerRuntimeStagingRoot(options.stateRoot)).toLowerCase()) ? resolve(source)
     : stageWorkerExecutable(source, options.stateRoot, cli === 'grok' ? 'grok-build' : 'claude-code');
   const home = homedir();
   const providerRoot = join(options.stateRoot, 'providers', cli);
@@ -181,16 +201,10 @@ export function portableClaudeConfig(config: Record<string, any>, sourceRoot: st
   const configurationDirectory = config.configurationDirectory && isAbsolute(config.configurationDirectory)
     ? resolve(config.configurationDirectory)
     : cli === 'grok' && options.environment?.GROK_HOME?.trim() ? resolve(options.environment.GROK_HOME.trim()) : join(home, descriptor.signInFolder);
-  // Claude's policy starts from "deny everything" and lists exceptions, so its
-  // deny list names folders outside the project. Use the same credential and
-  // personal folders a Codex worker is denied, minus Claude's own sign-in folder.
-  const keep = (path: string) => {
-    const key = resolve(path).toLowerCase();
-    const needed = [configurationDirectory, executableFolder(source), options.stateRoot].map((item) => resolve(item).toLowerCase());
-    return needed.some((item) => item === key || item.startsWith(`${key}${sep}`));
-  };
-  const deniedParentPaths = [denyProbe, ...(codex.deniedSensitivePaths ?? defaultSensitivePaths(home, sourceRoot, present))
-    .filter((path: string) => !keep(path))];
+  // Workers run under the default-deny policy (worker-sandbox.ts), so no list of
+  // private folders is needed; the scope keeps one Amadeus-owned folder that
+  // must stay unreadable, and the acceptance probe tests everything else.
+  const deniedParentPaths = [denyProbe];
   return {
     ...config,
     schemaVersion: 1,

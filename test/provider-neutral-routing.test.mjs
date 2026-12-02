@@ -164,7 +164,7 @@ test('workerCommandsEnabled=false disables the Codex shell tool too', { skip: NE
   assert.equal(shellDisabled({ ...base, workerCommandsEnabled: false }), true);
 });
 
-test('a portable Claude worker config needs no Cursor setup and denies the Codex sensitive folders except its sign-in', (t) => {
+test('a portable Claude worker config needs no Cursor setup and carries no list of private folders', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'amadeus-portable-claude-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const project = join(root, 'project');
@@ -178,14 +178,17 @@ test('a portable Claude worker config needs no Cursor setup and denies the Codex
   const codex = { executable: join(root, 'codex.exe'), deniedSourceRoot: project, assignedProjectRoot: project,
     readableProjectRoots: [project], deniedParentPaths: [root], protectedPaths: [join(project, '.git')],
     deniedSensitivePaths: [sensitive, signIn], isolationSecurityStateProbe: join(root, 'probe.ps1') };
+  process.env.AMADEUS_WORKER_RUNTIME_ROOT = join(root, 'worker-runtimes');
+  t.after(() => { delete process.env.AMADEUS_WORKER_RUNTIME_ROOT; });
   const config = portableClaudeConfig({ developmentMode: true, writableWorkspacePaths: ['.'] }, project,
     { stateRoot, claudeExecutable: install, codex });
   assert.equal(config.containmentExecutable, codex.executable);
-  assert.ok(config.executable.startsWith(stateRoot), 'executable is staged inside the Amadeus state folder');
+  assert.ok(config.executable.startsWith(join(root, 'worker-runtimes')), 'executable is staged in the Amadeus worker-runtime folder');
   assert.equal(readFileSync(config.executable, 'utf8'), 'fake-claude-binary');
-  assert.ok(config.deniedParentPaths.includes(sensitive));
-  assert.ok(!config.deniedParentPaths.includes(signIn), 'Claude keeps its own sign-in folder');
-  assert.ok(config.deniedParentPaths.some((path) => path.endsWith('deny-probe')) && existsSync(config.deniedParentPaths[0]));
+  // Default deny needs no list of private folders; only the Amadeus-owned probe folder is named.
+  assert.deepEqual(config.deniedParentPaths.map((path) => path.endsWith('deny-probe')), [true]);
+  assert.ok(existsSync(config.deniedParentPaths[0]));
+  assert.ok(!config.deniedParentPaths.includes(sensitive) && !config.deniedParentPaths.includes(signIn));
   assert.deepEqual(config.readableProjectRoots, [project]);
   assert.equal(config.apiKeyAuthenticationAllowed, false);
   assert.equal(config.writableWorkspacePaths[0], '.');

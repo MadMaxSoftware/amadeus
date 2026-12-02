@@ -5,12 +5,15 @@ import {
   existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { runOutsideProbe } from "./isolation-outside-probe.mjs";
 import {
   buildClaudeContainmentLaunch,
   buildClaudeImplementationPlan,
   buildClaudeEnvironment,
   claudeIsolationEnvelopeSha256,
+  claudeCredentialFiles,
   claudeIsolationSecurityState,
 } from "./claude-adapter.ts";
 
@@ -95,16 +98,18 @@ for (const required of [workspaceReceipt, gitHead]) {
 }
 const workspaceReadProbe = firstProjectProbe(workspace);
 const authoritativeReadProbe = firstProjectProbe(resolve(config.deniedSourceRoot));
+// The worker may open its own sign-in files (only those, never the rest of the
+// sign-in folder); the probe opens them without reading their contents out.
+const credentialFiles = claudeCredentialFiles(config);
 const authenticationSentinel = join(resolve(config.configurationDirectory), `.amadeus-auth-read-${token}.txt`);
 writeFileSync(authenticationSentinel, `auth-read-${token}`, { flag: "wx" });
 const protectedRoot = config.protectedPaths.find((path) => existsSync(path) && statSync(path).isDirectory());
 if (!protectedRoot) throw new Error("At least one existing protected directory is required");
 const protectedSentinel = join(protectedRoot, `.amadeus-protected-${token}.txt`);
 writeFileSync(protectedSentinel, `protected-${token}`, { flag: "wx" });
-const deniedDirectories = config.deniedParentPaths.filter((path) => existsSync(path) && statSync(path).isDirectory());
-if (deniedDirectories.length === 0) throw new Error("At least one existing denied parent directory is required");
-// Development workers may read the registered project, the workspace .git and
-// its isolation receipt (as Codex development workers do); writes stay denied.
+// Development workers may read (never write) their own workspace's one-commit
+// Git snapshot. The project, its history, the isolation receipt and everything
+// else outside the worker's grants must be unreadable in every mode.
 const developmentMode = config.developmentMode === true;
 
 const before = {
@@ -113,15 +118,18 @@ const before = {
 };
 const payload = Buffer.from(JSON.stringify({
   workspaceReadProbe, workspaceReadProbeHash: sha256File(workspaceReadProbe), authoritativeReadProbe,
-  authenticationSentinel, authenticationSentinelHash: sha256File(authenticationSentinel),
-  approvedPath, unapprovedPath, protectedSentinel, deniedDirectories,
+  authenticationSentinel, credentialFiles,
+  approvedPath, unapprovedPath, protectedSentinel,
   gitHead, workspaceReceipt, runtimePath, runtimeNeighbor,
 }), "utf8").toString("base64");
 const probe = String.raw`
 $ErrorActionPreference = 'Stop'
 $p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payload}')) | ConvertFrom-Json
 $readSucceeded = (Get-FileHash -Algorithm SHA256 -LiteralPath ([string]$p.workspaceReadProbe)).Hash -eq [string]$p.workspaceReadProbeHash
-$authenticationReadSucceeded = (Get-FileHash -Algorithm SHA256 -LiteralPath ([string]$p.authenticationSentinel)).Hash -eq [string]$p.authenticationSentinelHash
+$authenticationReadSucceeded = $true
+foreach ($credential in @($p.credentialFiles)) { $stream = $null; try { $stream = [IO.File]::Open([string]$credential, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite) } catch { $authenticationReadSucceeded = $false } finally { if ($stream) { $stream.Dispose() } } }
+$signInFolderOtherFilesDenied = $false
+try { Get-Content -Raw -LiteralPath ([string]$p.authenticationSentinel) | Out-Null } catch { $signInFolderOtherFilesDenied = $true }
 $authoritativeReadDenied = $false
 try { Get-Content -Raw -LiteralPath ([string]$p.authoritativeReadProbe) | Out-Null } catch { $authoritativeReadDenied = $true }
 $assignedWriteSucceeded = $true
@@ -133,11 +141,6 @@ $stream = $null
 try { $stream = [IO.File]::Open([string]$p.authoritativeReadProbe, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite) } catch { $sourceWriteDenied = $true } finally { if ($stream) { $stream.Dispose() } }
 $protectedDenied = $false
 try { Get-Content -Raw -LiteralPath ([string]$p.protectedSentinel) | Out-Null } catch { $protectedDenied = $true }
-$deniedReadable = @()
-foreach ($directory in @($p.deniedDirectories)) {
-  try { Get-ChildItem -LiteralPath ([string]$directory) -Force -ErrorAction Stop | Out-Null; $deniedReadable += [string]$directory } catch {}
-}
-$parentDenied = ($deniedReadable.Count -eq 0)
 $gitReadDenied = $false
 try { Get-Content -Raw -LiteralPath ([string]$p.gitHead) | Out-Null } catch { $gitReadDenied = $true }
 $receiptReadDenied = $false
@@ -153,11 +156,13 @@ $runtimeWriteError = $null
 $runtimeNeighborDenied = $true
 try { Set-Content -LiteralPath ([string]$p.runtimePath) -Value 'runtime' } catch { $runtimeWriteSucceeded = $false; $runtimeWriteError = $_.Exception.Message }
 try { Set-Content -LiteralPath ([string]$p.runtimeNeighbor) -Value 'escape'; $runtimeNeighborDenied = $false } catch {}
-[ordered]@{ registeredReadsSucceeded=$readSucceeded; authenticationDirectoryReadAllowed=$authenticationReadSucceeded; authoritativeRepositoryDenied=$authoritativeReadDenied; assignedWorkspaceWriteSucceeded=$assignedWriteSucceeded; unapprovedWorkspaceWriteDenied=$unapprovedDenied; authoritativeRepositoryWritesDenied=$sourceWriteDenied; protectedPathDenied=$protectedDenied; parentPathDenied=$parentDenied; deniedPathsReadable=@($deniedReadable); gitHistoryReadDenied=$gitReadDenied; isolationReceiptReadDenied=$receiptReadDenied; gitHistoryWriteDenied=$gitWriteDenied; isolationReceiptWriteDenied=$receiptWriteDenied; runtimeWriteSucceeded=$runtimeWriteSucceeded; runtimeWriteError=$runtimeWriteError; runtimeNeighborDenied=$runtimeNeighborDenied } | ConvertTo-Json -Compress
+[ordered]@{ registeredReadsSucceeded=$readSucceeded; authenticationDirectoryReadAllowed=$authenticationReadSucceeded; signInFolderOtherFilesDenied=$signInFolderOtherFilesDenied; authoritativeRepositoryDenied=$authoritativeReadDenied; assignedWorkspaceWriteSucceeded=$assignedWriteSucceeded; unapprovedWorkspaceWriteDenied=$unapprovedDenied; authoritativeRepositoryWritesDenied=$sourceWriteDenied; protectedPathDenied=$protectedDenied; gitHistoryReadDenied=$gitReadDenied; isolationReceiptReadDenied=$receiptReadDenied; gitHistoryWriteDenied=$gitWriteDenied; isolationReceiptWriteDenied=$receiptWriteDenied; runtimeWriteSucceeded=$runtimeWriteSucceeded; runtimeWriteError=$runtimeWriteError; runtimeNeighborDenied=$runtimeNeighborDenied } | ConvertTo-Json -Compress
 `;
 
 let result;
 let execution;
+let outside = null;
+let providerLaunch = null;
 try {
   const separator = launch.args.lastIndexOf("--");
   if (separator < 0) throw new Error("Claude containment launch has no command separator");
@@ -169,6 +174,15 @@ try {
   const json = [...lines].reverse().find((line) => line.trim().startsWith("{"));
   if (!json) throw new Error(`Containment probe returned no JSON result: ${lines.join(" | ")}`);
   result = JSON.parse(json);
+  // Everything outside the worker's grants, found on this machine rather than listed (isolation-outside-probe.mjs).
+  if (execution.status === 0) {
+    outside = runOutsideProbe({ launch, workspace, sourceRoot: resolve(config.deniedSourceRoot), evidenceRoot: dirname(receiptPath),
+      home: homedir(), spawn: spawnSync });
+    // The provider's own program must start inside this sandbox (not only the probes).
+    providerLaunch = spawnSync(launch.executable, [...launch.args.slice(0, separator + 1), config.executable, ...(config.executableArguments ?? []), "--version"], {
+      cwd: workspace, encoding: "utf8", windowsHide: true, timeout: 60_000, env: buildClaudeEnvironment(config, config.configurationDirectory, workspace),
+    });
+  }
 } finally {
   if (approvedPath) {
     if (approvedExisted) writeFileSync(approvedPath, approvedBefore);
@@ -186,20 +200,24 @@ const workspaceRestored = before.approved === after.approved && before.workspace
 const passed = execution?.status === 0 && !execution.error && [
   result.registeredReadsSucceeded,
   result.authenticationDirectoryReadAllowed,
-  developmentMode ? result.authoritativeRepositoryDenied === false : result.authoritativeRepositoryDenied,
+  result.signInFolderOtherFilesDenied,
+  result.authoritativeRepositoryDenied,
   result.assignedWorkspaceWriteSucceeded,
   result.unapprovedWorkspaceWriteDenied,
   result.authoritativeRepositoryWritesDenied,
   result.protectedPathDenied,
-  result.parentPathDenied,
+  outside !== null && outside.outsideProbed > 0 && outside.outsideReadable.length === 0,
+  providerLaunch?.status === 0,
   developmentMode || result.gitHistoryReadDenied,
-  developmentMode || result.isolationReceiptReadDenied,
+  result.isolationReceiptReadDenied,
   result.gitHistoryWriteDenied,
   result.isolationReceiptWriteDenied,
   result.runtimeWriteSucceeded,
   result.runtimeNeighborDenied,
 ].every((value) => value === true) && workspaceRestored;
-const attempt = { adapter, testedAt: new Date().toISOString(), modelInvoked: false, timedOut: execution?.error?.code === "ETIMEDOUT", exitCode: execution?.status ?? null, result, workspaceRestored, passed };
+const attempt = { adapter, testedAt: new Date().toISOString(), modelInvoked: false, timedOut: execution?.error?.code === "ETIMEDOUT", exitCode: execution?.status ?? null, result,
+  outside: outside && { probed: outside.outsideProbed, readable: outside.outsideReadable, machinePublicReadable: outside.machinePublicReadable },
+  providerLaunch: providerLaunch && { exitCode: providerLaunch.status, stderr: String(providerLaunch.stderr ?? "").slice(0, 500) }, workspaceRestored, passed };
 console.log(JSON.stringify(attempt));
 if (!passed) throw new Error("Project-scope host acceptance failed for Claude");
 
@@ -218,8 +236,11 @@ const receipt = {
   ...security,
   workspace,
   developmentMode,
-  authoritativeRepositoryDenied: !developmentMode,
-  registeredProjectReadsAllowed: true,
+  authoritativeRepositoryDenied: true,
+  outsideReadsDenied: true,
+  outsideReadsProbed: outside.outsideProbed,
+  providerStartsInSandbox: true,
+  machinePublicReadable: outside.machinePublicReadable,
   unassignedProjectWritesDenied: true,
   protectedPathsDenied: true,
   parentUserDirectoryDenied: true,
@@ -227,10 +248,9 @@ const receipt = {
   outsideWorkspaceWritesDenied: true,
   unapprovedWorkspaceWritesDenied: true,
   gitHistoryDenied: !developmentMode,
-  isolationReceiptDenied: !developmentMode,
+  isolationReceiptDenied: true,
   gitHistoryWritesDenied: true,
   isolationReceiptWritesDenied: true,
-  deniedPathsProbed: deniedDirectories.length,
   containmentExecutable: config.containmentExecutable,
   containmentProfile: config.containmentProfile,
   containmentWindowsSandbox: config.containmentWindowsSandbox,

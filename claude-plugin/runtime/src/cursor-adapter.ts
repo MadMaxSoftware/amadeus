@@ -8,8 +8,10 @@ import { verifyWorkspace } from "./worker-isolation.ts";
 import { terminateWorkerTree, WORKER_PROCESS_GROUP } from "./worker-process.ts";
 import { WORKER_RUNTIME_DIRECTORY, workerRuntimeLayout } from "./worker-runtime-layout.ts";
 import { isolationSecurityStateBinding } from "./isolation-security-state.ts";
-import { developerToolEnvironment } from "./worker-environment.ts";
-import { assertWorkspaceOutsideProject, assertNoWorkspaceReparsePoints, containedLaunch, denyByDefaultFilesystemPolicy, normalizeProjectScope as normalizeSharedProjectScope, normalizeWritableWorkspacePaths as normalizeSharedWritablePaths, workspacePermissionEntries, writableParentChain as sharedWritableParentChain } from "./worker-sandbox.ts";
+import { developerToolEnvironment, workerGitEnvironment } from "./worker-environment.ts";
+import { jobFilesystemPolicy } from "./worker-tool-paths.ts";
+import { WINDOWS_WORKER_NODE_OPTIONS } from "./codex-adapter.ts";
+import { assertWorkspaceOutsideProject, assertNoWorkspaceReparsePoints, containedLaunch, normalizeProjectScope as normalizeSharedProjectScope, normalizeWritableWorkspacePaths as normalizeSharedWritablePaths, workspacePermissionEntries, writableParentChain as sharedWritableParentChain } from "./worker-sandbox.ts";
 import { containedEnvelopeCore, containedSecurityBoundaryPaths, containedWriteReceiptChecks } from "./worker-receipts.ts";
 
 export type CursorAdapterConfig = {
@@ -79,6 +81,8 @@ export type CursorWriteIsolationReceipt = {
   gitHistoryDenied: true;
   isolationReceiptDenied: true;
   registeredProjectReadsAllowed?: true;
+  outsideReadsDenied?: boolean;
+  outsideReadsProbed?: number;
   unassignedProjectWritesDenied?: true;
   protectedPathsDenied?: true;
   parentUserDirectoryDenied?: true;
@@ -118,6 +122,8 @@ export type CursorReadIsolationReceipt = {
   gitHistoryDenied: true;
   protectedEvidenceDenied: true;
   registeredProjectReadsAllowed?: true;
+  outsideReadsDenied?: boolean;
+  outsideReadsProbed?: number;
   unassignedProjectWritesDenied?: true;
   protectedPathsDenied?: true;
   parentUserDirectoryDenied?: true;
@@ -242,6 +248,7 @@ export function buildCursorEnvironment(config: CursorAdapterConfig, configuratio
     CURSOR_CONTAINED_HOME: resolve(config.containedUserProfile),
     CURSOR_CONTAINED_WORKSPACE: workspace ? resolve(workspace) : "",
     NODE_COMPILE_CACHE: resolve(resolvedConfigurationDirectory, "node-cache"),
+    ...(workspace ? workerGitEnvironment(resolve(workspace)) : {}),
     // Cursor's Windows shell backend writes short PowerShell wrapper scripts to
     // the process temp directory. Keep those wrappers inside the per-job runtime
     // directory that the containment profile already permits.
@@ -249,7 +256,11 @@ export function buildCursorEnvironment(config: CursorAdapterConfig, configuratio
     TMP: temporaryDirectory,
     TMPDIR: temporaryDirectory,
   };
-  environment.NODE_OPTIONS = `--require=${resolve(config.pathVerifierShim)}`;
+  // Under the default-deny sandbox Node cannot inspect the folders above its
+  // own (their listing is denied), so it must not walk them to resolve paths:
+  // the same rule Codex workers use (WINDOWS_WORKER_NODE_OPTIONS).
+  environment.NODE_OPTIONS = [`--require=${resolve(config.pathVerifierShim)}`,
+    ...(process.platform === "win32" ? [WINDOWS_WORKER_NODE_OPTIONS] : [])].join(" ");
   return environment;
 }
 
@@ -262,22 +273,19 @@ export function buildCursorContainmentLaunch(
 ): { executable: string; args: string[]; cwd: string } {
   const cwd = assertSafeConfig(config, workspace);
   const writablePaths = writableWorkspacePaths.length > 0 ? normalizeSharedWritablePaths(writableWorkspacePaths, { label: "Cursor", required: true }) : [];
-  const deniedRoot = resolve(config.deniedSourceRoot);
   const runtimeWrite = runtimeWritableDirectory ? resolve(runtimeWritableDirectory) : null;
   const runtimePermissions = workerRuntimeLayout(config.runtimeConfigurationRoot, runtimeWrite ?? undefined);
-  // Cursor itself needs repository metadata to establish project context.
-  // The CLI allowlist still denies model-tool reads and the OS layer keeps both
-  // paths read-only, which the host acceptance verifies.
-  const workspacePermissions = workspacePermissionEntries(writablePaths, "read");
-  const projectScope = normalizeSharedProjectScope(config, { label: "Cursor", deniedPaths: "outside-projects" });
-  const absoluteWorkspaceWrites = [...new Set(writablePaths.map((path) => resolve(cwd, path)))];
+  // Validates the scope when one is configured; the policy itself grants none of it.
+  normalizeSharedProjectScope(config, { label: "Cursor", deniedPaths: "outside-projects" });
   const launcherReadPaths = (config.executableArguments ?? [])
     .filter((value) => isAbsolute(value) && existsSync(value))
     .flatMap((path) => [resolve(path), dirname(resolve(path))]);
-  const filesystem = projectScope
-    ? denyByDefaultFilesystemPolicy({ scope: projectScope, workspacePermissions, absoluteWorkspaceWrites, runtimePermissions,
-      processReadPaths: [dirname(config.executable), ...launcherReadPaths, config.authenticationFile, config.userInfoShim, config.pathVerifierShim] })
-    : `":root"="read",":workspace_roots"={${workspacePermissions}},${JSON.stringify(deniedRoot)}="${config.developmentMode ? "read" : "deny"}"${runtimePermissions}`;
+  // Cursor needs its workspace's own one-commit Git snapshot to establish
+  // project context; it stays read-only and the isolation receipt stays denied.
+  const filesystem = jobFilesystemPolicy({ workspace: cwd, writablePaths, gitAccess: "read",
+    providerReadPaths: [dirname(config.executable), ...launcherReadPaths, config.authenticationFile, config.userInfoShim, config.pathVerifierShim],
+    deniedSourceRoot: config.deniedSourceRoot, runtimePermissions,
+    evidenceRoot: config.writeIsolationReceipt && isAbsolute(config.writeIsolationReceipt) ? dirname(resolve(config.writeIsolationReceipt)) : null });
   return containedLaunch({ containmentExecutable: config.containmentExecutable, sandbox: config.containmentWindowsSandbox,
     profile: config.containmentProfile, description: "Cursor contained worker", filesystem, networkEnabled: true,
     cwd, executable: config.executable, executableArguments: config.executableArguments, args: workerArgs });
@@ -375,8 +383,8 @@ function validatedWriteIsolationReceipt(config: CursorAdapterConfig, workspace: 
   const checks: Array<[string, boolean]> = [
     ...containedWriteReceiptChecks({ receipt, config, workspace, executableVersion, adapterPath: cursorAdapterPath,
       envelopeSha256: cursorIsolationEnvelopeSha256(config, workspace), expectedWritablePaths: expectedPaths, scoped, securityState, sha256File }),
-    // Cursor only: a scoped worker may read the authoritative project; .git and the receipt stay unreadable to its tools.
-    ["authoritative repository probe", scoped ? receipt.authoritativeRepositoryDenied === false : receipt.authoritativeRepositoryDenied === true],
+    // The authoritative project is unreadable; .git and the receipt stay unreadable to Cursor's tools.
+    ["authoritative repository probe", receipt.authoritativeRepositoryDenied === true],
     ["git probe", receipt.gitHistoryDenied === true], ["isolation receipt probe", receipt.isolationReceiptDenied === true],
     ["Cursor sandbox", receipt.cursorSandboxMode === config.sandbox],
   ];
@@ -408,11 +416,11 @@ function validatedReadIsolationReceipt(config: CursorAdapterConfig, workspace: s
     || JSON.stringify(receipt.mutableBoundaryRoots) !== JSON.stringify(securityState.mutableBoundaryRoots)
     || receipt.hostSecurityStateFingerprint !== securityState.hostSecurityStateFingerprint
     || resolve(receipt.workspace) !== resolve(workspace)
-    || (normalizeSharedProjectScope(config, { label: "Cursor", deniedPaths: "outside-projects" }) ? receipt.authoritativeRepositoryDenied !== false : receipt.authoritativeRepositoryDenied !== true)
+    || receipt.authoritativeRepositoryDenied !== true
+    || receipt.outsideReadsDenied !== true || !(Number(receipt.outsideReadsProbed) > 0)
     || receipt.outsideWorkspaceReadsDenied !== true || receipt.gitHistoryDenied !== true
     || receipt.protectedEvidenceDenied !== true
-    || normalizeSharedProjectScope(config, { label: "Cursor", deniedPaths: "outside-projects" }) && (receipt.registeredProjectReadsAllowed !== true
-      || receipt.unassignedProjectWritesDenied !== true || receipt.protectedPathsDenied !== true
+    || normalizeSharedProjectScope(config, { label: "Cursor", deniedPaths: "outside-projects" }) && (receipt.unassignedProjectWritesDenied !== true || receipt.protectedPathsDenied !== true
       || receipt.parentUserDirectoryDenied !== true)) {
     throw new Error("Cursor read-isolation receipt is stale or scoped to a different executable, adapter, harness, workspace, or permission envelope; rerun the approved non-model host acceptance");
   }
@@ -564,6 +572,23 @@ export function parseCursorResult(jsonl: string): CursorResultReceipt {
   }
   if (results.length !== 1) throw new Error(`Expected exactly one successful Cursor result event; found ${results.length}`);
   return results[0];
+}
+
+/**
+ * Ask Cursor, from inside the worker sandbox, whether it is signed in. Cursor
+ * may keep its sign-in somewhere an isolated worker must not reach (such as
+ * the operating system's credential store, which holds every saved
+ * credential); then it cannot run isolated and is refused. Only the yes/no
+ * answer is kept, never the CLI's output (it names the account).
+ */
+export function cursorSignedInInSandbox(config: CursorAdapterConfig, workspace: string, runtimeDirectory: string): boolean {
+  mkdirSync(resolve(runtimeDirectory, "tmp"), { recursive: true });
+  const launch = buildCursorContainmentLaunch(config, workspace, ["status"], [], runtimeDirectory);
+  const result = spawnSync(launch.executable, launch.args, {
+    cwd: launch.cwd, env: buildCursorEnvironment(config, runtimeDirectory, workspace), encoding: "utf8", windowsHide: true, timeout: 60_000,
+  });
+  const text = `${result.stdout ?? ""}\n${result.stderr ?? ""}`.replace(/\u001b\[[0-9;?]*[ -\/]*[@-~]/g, "");
+  return result.status === 0 && /\blogged in\b/i.test(text) && !/\bnot logged in\b/i.test(text);
 }
 
 export function inspectCursorCli(config: CursorAdapterConfig): Record<string, unknown> {

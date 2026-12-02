@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "n
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   assertClaudeImplementationDispatchAllowed,
+  refreshClaudeSignIn,
   parseClaudeResult,
   runClaudeImplementation,
   type ClaudeAdapterConfig,
@@ -177,6 +178,11 @@ export class ClaudeWorkerDriver implements WorkerDriver {
     persistEvidence({ stdout: "", stderr: "", captureWorkspace: true });
     materializeWritableWorkspacePaths(workspace, config.writableWorkspacePaths ?? []);
     const seed = context.seedPatch ? seedWorkspaceWithPatch(workspace, context.seedPatch) : null;
+    // The worker may only read its sign-in file, so renew the sign-in on the host first.
+    const signIn = refreshClaudeSignIn(config);
+    if (signIn.signedIn === false) {
+      throw new DefiniteWorkerFailure("Claude Code is not signed in on this computer, so the Claude worker cannot run. Sign in to Claude Code (claude auth login), then retry.");
+    }
     config = this.prepareAcceptance({ adapter: "claude", config, workspace,
       artifactRoot: this.paths.artifactRoot, workspaceId }) as ClaudeAdapterConfig;
     assertClaudeImplementationDispatchAllowed(config, workspace);

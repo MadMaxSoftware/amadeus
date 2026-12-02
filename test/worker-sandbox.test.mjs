@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { assertWorkspaceOutsideProject, developmentFilesystemPolicy, normalizeProjectScope, normalizeWritableWorkspacePaths,
-  workspacePermissionEntries, writableParentChain } from '../src/worker-sandbox.ts';
+import { assertWorkspaceOutsideProject, broadGrantReason, normalizeProjectScope, normalizeWritableWorkspacePaths,
+  workerFilesystemPolicy, workspacePermissionEntries, writableParentChain } from '../src/worker-sandbox.ts';
 import { PROCESS_PLUMBING_VARIABLES, processPlumbingEnvironment } from '../src/worker-environment.ts';
 
 test('writable paths: the strictest rules apply to every worker', () => {
@@ -43,27 +43,36 @@ test('a workspace may not sit inside the project, in either slash style, nor wri
   assert.throws(() => writableParentChain(root, ['missing/deeper/file.md']), /must be materialized/);
 });
 
-test('the development policy denies private folders and evidence, and writes only in the workspace', { skip: process.platform !== 'win32' && 'Windows path rules' }, () => {
-  const scope = { assignedProjectRoot: 'C:\\P\\app', readableProjectRoots: ['C:\\P\\app'], deniedParentPaths: ['C:\\P'],
-    protectedPaths: ['C:\\P\\app\\.git'], deniedSensitivePaths: ['C:\\U\\.ssh'] };
-  const policy = developmentFilesystemPolicy({ scope, extraDenies: ['C:\\S\\patches'], workspace: 'C:\\W\\ws', writablePaths: ['.'],
-    metadataAccess: 'read', processReadPaths: ['C:\\bin'] });
-  assert.match(policy, /^":root"="read",":minimal"="read"/);
-  for (const deny of ['C:\\\\P"="deny', 'C:\\\\U\\\\.ssh"="deny', 'C:\\\\S\\\\patches"="deny', 'C:\\\\P\\\\app\\\\.git"="deny']) assert.ok(policy.includes(deny), deny);
-  assert.ok(policy.includes('"C:\\\\W\\\\ws"="write"'));
+test('every worker policy denies everything by default and grants only its own reads', { skip: process.platform !== 'win32' && 'Windows path rules' }, () => {
+  const boundary = { home: 'D:\\Profiles\\alex', protectedRoots: ['D:\\Code\\app', 'D:\\Profiles\\alex\\Amadeus\\patches'] };
+  const policy = workerFilesystemPolicy({ workspace: 'D:\\Code\\.amadeus-worker-workspaces\\h\\job-a1', writablePaths: ['.'], gitAccess: 'read',
+    readPaths: ['D:\\Tools\\node', 'D:\\Profiles\\alex\\.claude\\.credentials.json'], boundary });
+  assert.match(policy, /^":root"="deny"/);
+  assert.doesNotMatch(policy, /":root"="read"|":minimal"/);
+  assert.ok(policy.includes('"D:\\\\Tools\\\\node"="read"'));
+  assert.ok(policy.includes('"D:\\\\Code\\\\.amadeus-worker-workspaces\\\\h\\\\job-a1"="write"'));
+  assert.ok(policy.includes('job-a1\\\\.worker-isolation.json"="deny"'), 'the isolation receipt is never readable');
   assert.equal((policy.match(/="write"/g) ?? []).length, 2, 'the workspace itself and its relative root entry only');
   assert.equal(workspacePermissionEntries(['docs'], 'deny'), '"."="read","docs"="write",".git"="deny",".worker-isolation.json"="deny"');
+  // Grants that would reach the user's folders, the project, the evidence or other jobs are refused, by rule.
+  const workspace = 'D:\\Code\\.amadeus-worker-workspaces\\h\\job-a1';
+  for (const [path, reason] of [['D:\\', /root/], ['D:\\Profiles', /home folder/], ['D:\\Profiles\\alex', /home folder/],
+    ['D:\\Code\\.amadeus-worker-workspaces', /workspace/], ['D:\\Code\\app', /project/], ['D:\\Code\\app\\src', /project/],
+    ['D:\\Profiles\\alex\\Amadeus', /evidence/]]) {
+    assert.match(String(broadGrantReason(path, { ...boundary, workspace })), reason, path);
+    assert.throws(() => workerFilesystemPolicy({ workspace, writablePaths: [], gitAccess: 'deny', readPaths: [path], boundary }), /Refusing to let a worker read/);
+  }
+  assert.equal(broadGrantReason('D:\\Profiles\\alex\\AppData\\Local\\Programs\\Python\\Python312', { ...boundary, workspace }), null);
 });
 
-test('on macOS and Linux the development policy denies private folders and evidence, and writes only in the workspace', { skip: process.platform === 'win32' && 'POSIX path rules' }, () => {
-  const scope = { assignedProjectRoot: '/P/app', readableProjectRoots: ['/P/app'], deniedParentPaths: ['/P'],
-    protectedPaths: ['/P/app/.git'], deniedSensitivePaths: ['/U/.ssh'] };
-  const policy = developmentFilesystemPolicy({ scope, extraDenies: ['/S/patches'], workspace: '/W/ws', writablePaths: ['.'],
-    metadataAccess: 'read', processReadPaths: ['/bin'] });
-  assert.match(policy, /^":root"="read",":minimal"="read"/);
-  for (const deny of ['"/P"="deny"', '"/U/.ssh"="deny"', '"/S/patches"="deny"', '"/P/app/.git"="deny"']) assert.ok(policy.includes(deny), deny);
-  assert.ok(policy.includes('"/W/ws"="write"'));
-  assert.equal((policy.match(/="write"/g) ?? []).length, 2, 'the workspace itself and its relative root entry only');
+test('on macOS and Linux the worker policy is the same default-deny rule', { skip: process.platform === 'win32' && 'POSIX path rules' }, () => {
+  const boundary = { home: '/home/sam', protectedRoots: ['/srv/code/app'] };
+  const policy = workerFilesystemPolicy({ workspace: '/srv/code/.amadeus-worker-workspaces/h/job-a1', writablePaths: ['.'], gitAccess: 'read',
+    readPaths: ['/opt/node'], boundary });
+  assert.match(policy, /^":root"="deny"/);
+  assert.ok(policy.includes('"/opt/node"="read"'));
+  assert.throws(() => workerFilesystemPolicy({ workspace: '/srv/code/.amadeus-worker-workspaces/h/job-a1', writablePaths: [], gitAccess: 'deny',
+    readPaths: ['/home'], boundary }), /home folder/);
 });
 
 test('a worker workspace inside the project is refused with either slash style', () => {
