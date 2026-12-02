@@ -147,9 +147,10 @@ test('Cursor takes work only after it said, inside the sandbox, that it is signe
 
 test('Cursor workers get Amadeus\'s own sign-in folder, never the owner\'s, on any machine', { skip: windowsOnly }, () => {
   const state = 'Q:\\Somewhere\\amadeus-state';
-  const folders = amadeusCursorFolders(state, 'win32');
-  assert.equal(folders.authenticationFile, 'Q:\\Somewhere\\amadeus-state\\providers\\cursor\\appdata\\Cursor\\auth.json');
-  assert.equal(amadeusOwnedCursorSignInFolder(folders), 'Q:\\Somewhere\\amadeus-state\\providers\\cursor\\appdata\\Cursor');
+  // On Windows the sandbox cannot write inside the application-data area, so the folder sits under the home folder.
+  const folders = amadeusCursorFolders(state, 'win32', 'P:\\Users\\kim');
+  assert.equal(folders.authenticationFile, 'P:\\Users\\kim\\.amadeus\\providers\\cursor\\appdata\\Cursor\\auth.json');
+  assert.equal(amadeusOwnedCursorSignInFolder(folders), 'P:\\Users\\kim\\.amadeus\\providers\\cursor\\appdata\\Cursor');
   // A sign-in kept anywhere else (such as the owner's own roaming folder) is never made writable.
   assert.equal(amadeusOwnedCursorSignInFolder({ authenticationFile: 'Q:\\Users\\someone\\AppData\\Roaming\\Cursor\\auth.json',
     containedAppData: folders.containedAppData }), null);

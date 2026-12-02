@@ -18,7 +18,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { stageWorkerFolder } from "./portable-runtime.ts";
+import { sandboxReachableDataRoot, stageWorkerFolder } from "./portable-runtime.ts";
 
 export type CursorInstall = {
   launcher: string;
@@ -126,9 +126,13 @@ export function cursorAuthenticationFile(environment: NodeJS.ProcessEnv = proces
     : join(environment.XDG_CONFIG_HOME ?? join(home, ".config"), "cursor", "auth.json");
 }
 
-/** Amadeus's own Cursor folders inside its state: the worker's APPDATA and home, where its sign-in lives. */
-export function amadeusCursorFolders(stateRoot: string, platform: NodeJS.Platform = process.platform) {
-  const providerRoot = join(stateRoot, "providers", "cursor");
+/**
+ * Amadeus's own Cursor folders: the worker's APPDATA and home, where its
+ * sign-in lives. Cursor writes its sign-in from inside the sandbox, so they sit
+ * where a sandboxed worker can write (see sandboxReachableDataRoot).
+ */
+export function amadeusCursorFolders(stateRoot: string, platform: NodeJS.Platform = process.platform, home: string = homedir()) {
+  const providerRoot = join(sandboxReachableDataRoot(stateRoot, platform, home), "providers", "cursor");
   const containedAppData = join(providerRoot, "appdata");
   const containedUserProfile = join(providerRoot, "profile");
   const authenticationFile = cursorAuthenticationFile({ APPDATA: containedAppData, XDG_CONFIG_HOME: containedAppData,
@@ -147,9 +151,9 @@ export function portableCursorConfig(config: Record<string, any>, options: {
   const detection = options.detection ?? detectCursor({ environment: options.environment });
   // Only the install matters here: the worker uses Amadeus's own sign-in, checked inside the sandbox.
   if (!detection.install) throw new Error(detection.reason ?? "Cursor is unavailable");
-  const { containedAppData, containedUserProfile, denyProbe, authenticationFile } = amadeusCursorFolders(options.stateRoot);
-  for (const directory of [containedAppData, containedUserProfile, denyProbe, dirname(authenticationFile)]) mkdirSync(directory, { recursive: true });
   const home = (options.environment ?? process.env).USERPROFILE || (options.environment ?? process.env).HOME || homedir();
+  const { containedAppData, containedUserProfile, denyProbe, authenticationFile } = amadeusCursorFolders(options.stateRoot, process.platform, home);
+  for (const directory of [containedAppData, containedUserProfile, denyProbe, dirname(authenticationFile)]) mkdirSync(directory, { recursive: true });
   const codex = options.codex;
   // Run Cursor's own bundled runtime from the Amadeus staging folder (see workerRuntimeStagingRoot).
   const staged = stageWorkerFolder(dirname(detection.install.executable), options.stateRoot, "cursor-agent", detection.install.version);

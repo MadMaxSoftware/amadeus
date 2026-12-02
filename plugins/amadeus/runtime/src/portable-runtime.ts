@@ -105,7 +105,19 @@ export function workerRuntimeStagingRoot(stateRoot: string, platform: NodeJS.Pla
   environment: NodeJS.ProcessEnv = process.env): string {
   const override = environment.AMADEUS_WORKER_RUNTIME_ROOT?.trim();
   if (override && isAbsolute(override)) return resolve(override);
-  return platform === 'win32' ? join(home, '.amadeus', 'worker-runtimes') : join(stateRoot, 'software-runtime-homes');
+  return platform === 'win32' ? join(sandboxReachableDataRoot(stateRoot, platform, home), 'worker-runtimes') : join(stateRoot, 'software-runtime-homes');
+}
+
+/**
+ * Where Amadeus keeps data a sandboxed worker itself must use. On Windows the
+ * MXC sandbox can neither start programs from nor write to the per-user
+ * application-data area, even where the policy grants it (found live: writes
+ * there were refused while the same grant under the home folder worked), so
+ * that data sits in an Amadeus folder directly under the home folder. Elsewhere
+ * it stays in the Amadeus state folder.
+ */
+export function sandboxReachableDataRoot(stateRoot: string, platform: NodeJS.Platform = process.platform, home: string = homedir()): string {
+  return platform === 'win32' ? join(home, '.amadeus') : stateRoot;
 }
 
 /**
