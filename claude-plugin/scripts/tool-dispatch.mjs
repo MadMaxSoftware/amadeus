@@ -179,6 +179,28 @@ export async function goalPathLimitsView(paths, goalId, writableWorkspacePaths, 
   } catch { return null; }
 }
 
+/**
+ * The commands the goal names in doneWhen or the task, which Amadeus will run
+ * before it accepts "complete", and any it will not run, with the reason. Shown
+ * when work is delegated, so the owner can correct the wording first.
+ */
+export async function goalNamedChecksView(paths, goalId, coordinatorRoot = paths?.coordinatorRoot ?? productionPaths?.coordinatorRoot) {
+  if (!coordinatorRoot) return null;
+  try {
+    const named = await import(pathToFileURL(join(coordinatorRoot, "src", "named-checks.ts")).href);
+    const goal = withCoordinator(paths.database, (c) => c.getGoal(goalId));
+    const { checks, skipped } = named.extractNamedChecks(`${goal.success_criteria ?? ""}
+${goal.objective ?? ""}`,
+      { projectRoot: goal.project_root ? String(goal.project_root) : undefined });
+    const run = checks.map((check) => ({ command: check.command, mustDo: named.describeExpectation(check.expectation) }));
+    return { run, skipped,
+      message: run.length
+        ? `Before accepting "complete", Amadeus will run: ${run.map((check) => `${check.command} (${check.mustDo})`).join("; ")}.${skipped.length ? ` Not run: ${skipped.map((entry) => `${entry.command} (${entry.reason})`).join("; ")}.` : ""} Correct doneWhen now if this is wrong.`
+        : skipped.length ? `No named command will be run: ${skipped.map((entry) => `${entry.command} (${entry.reason})`).join("; ")}.`
+        : "doneWhen names no runnable command; completion is judged on the worker's evidence and Amadeus's own checks." };
+  } catch { return null; }
+}
+
 /** Starts queued goals that no live run is ahead of any more; a status read must never fail because of it. */
 async function startUnblockedQueue(paths) {
   try { await startUnblockedPending(paths.database, SERVER_SCRIPT); } catch { /* the next status read retries */ }
@@ -369,7 +391,8 @@ export async function callTool(name, rawArguments, paths = productionPaths, back
       pinRoute: args.pinRoute === true,
     }, paths);
     return { ...withCoordinator(paths.database, (c) => ownerWorkView(c, String(created.goal.id))),
-      pathLimits: await goalPathLimitsView(paths, String(created.goal.id), null) };
+      pathLimits: await goalPathLimitsView(paths, String(created.goal.id), null),
+      namedChecks: await goalNamedChecksView(paths, String(created.goal.id)) };
   }
   if (name === "apply_held_patch") {
     // One action after a scope hold: apply the already-verified patch, optionally widening the limits to its paths.

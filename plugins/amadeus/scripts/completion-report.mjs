@@ -29,6 +29,31 @@ export function completionGapCheck(goalEvents) {
   return auditCheck("completion_gap", "pass", `${flags.length} premature "complete" decision(s) were held for a completion check, and the gap was then accounted for.`);
 }
 
+/**
+ * The checks the goal named in its own words (doneWhen or the task), as the
+ * verifier last ran them: pass or fail per command. Null when none were named.
+ */
+export function namedChecksAudit(jobEvents) {
+  const notes = jobEvents.filter((event) => event.kind === "named_checks").map((event) => {
+    try { return JSON.parse(JSON.parse(String(event.detail)).detail); } catch { return null; }
+  }).filter(Boolean);
+  const latest = notes.at(-1);
+  if (!latest?.checks?.length) return null;
+  const failed = latest.checks.filter((check) => check.passed !== true);
+  const evidence = latest.checks.map((check) => ({ command: check.command, expectation: check.expectation, passed: check.passed === true,
+    ...(check.reason ? { reason: check.reason } : {}), ...(check.firstErrorLine ? { firstErrorLine: check.firstErrorLine } : {}) }));
+  return failed.length
+    ? auditCheck("named_checks", "fail", `${failed.length} of ${latest.checks.length} check(s) the goal named did not hold: ${failed.map((check) => `${check.command} (${check.reason ?? "failed"})`).join("; ")}`, evidence)
+    : auditCheck("named_checks", "pass", `All ${latest.checks.length} check(s) the goal named were run and held.`, evidence);
+}
+
+/** A worker's "no data" statements about required measures: listed as unverified, never a clean complete. */
+export function missingDataAudit(claims) {
+  if (!claims?.length) return null;
+  return auditCheck("missing_data_claims", "partial",
+    `Unverified: the worker reported ${claims.length} measure(s) as having no data. Check each before relying on this result.`, claims);
+}
+
 export function gitMilestoneCheckStatus(result) {
   if (!result) return "not_exercised";
   if (result.status === "committed_and_pushed") return "pass";
@@ -144,6 +169,13 @@ export async function completionAudit(goalId, paths) {
   const completionKeys = new Set(completed.map(({ job, detail }) => `${job.id}:${detail.step}`));
   const unmatched = started.filter(({ job, detail }) => !completionKeys.has(`${job.id}:${detail.step}`));
   checks.push(completionGapCheck(snapshot.goalEvents));
+  const namedChecks = namedChecksAudit(snapshot.jobs.flatMap((job) => job.events));
+  if (namedChecks) checks.push(namedChecks);
+  const claims = snapshot.goalEvents.filter((event) => event.kind === "missing_data_claims").map((event) => {
+    try { return JSON.parse(String(event.detail)).claims ?? []; } catch { return []; }
+  }).at(-1);
+  const unverifiedClaims = missingDataAudit(claims);
+  if (unverifiedClaims) checks.push(unverifiedClaims);
   checks.push(auditCheck("product_outcome", snapshot.goal.status === "completed" ? "pass" : "fail",
     snapshot.goal.status === "completed" ? "The product task is recorded complete with durable evidence." : `The product task ended as ${snapshot.goal.status}, not complete.`,
     { lastSummary: snapshot.goal.last_summary ?? null }));

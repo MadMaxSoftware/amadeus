@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { Coordinator } from "./coordinator.ts";
 import { nearMissLimit, pathsOutsideLimits } from "./goal-path-limits.ts";
+import { extractNamedChecks, type NamedCheck } from "./named-checks.ts";
 import type { CodexUsage } from "./usage-accounting.ts";
 import type { GoalDecision } from "./goal-protocol.ts";
 import { listDirtyPaths, type MilestoneGitResult } from "./milestone-git.ts";
@@ -60,6 +61,8 @@ export type WorkerContext = {
   progress?: (detail: WorkerProgress) => void;
   /** The previous iteration's patch that verification rejected; the recovery workspace starts with it applied. */
   seedPatch?: { path: string; sha256: string };
+  /** Commands the goal names (doneWhen or the task); verification runs them before "complete" is accepted. */
+  namedChecks?: NamedCheck[];
   /**
    * Call immediately before starting a model. False means the job was cancelled (for example, its goal
    * was paused) and the worker must not call the model.
@@ -107,6 +110,8 @@ export type VerificationReceipt = {
     outputTail?: string }>;
   /** Re-captured after the project's declared build step; applied instead of the worker's own patch. */
   patch?: PatchArtifact;
+  /** Each command the goal named, compared with what the goal says it should do. */
+  namedChecks?: Array<{ command: string; expectation: string; passed: boolean; reason?: string; firstErrorLine?: string | null; couldNotRun?: boolean }>;
   /**
    * When the project declares no test policy: the policy Amadeus suggests for the test setup it
    * found, and its dry run on an unchanged copy. Informational only; never gates the patch.
@@ -413,7 +418,12 @@ export class Orchestrator {
             financialBasis: "no-model", reason: "Independently verify the isolated change before authoritative apply.",
           }));
           verificationStepStarted = true;
+          // A worker's "complete" is checked against the commands the goal itself names.
+          const namedGoal = claimed.goal_id && result.goalDecision?.status === "complete" ? this.coordinator.getGoal(String(claimed.goal_id)) : null;
+          const namedChecks = namedGoal ? extractNamedChecks(`${String(namedGoal.success_criteria ?? "")}\n${String(namedGoal.objective ?? "")}`,
+            { projectRoot: namedGoal.project_root ? String(namedGoal.project_root) : undefined }).checks : [];
           const receipt = await this.options.verifier.verify(result, {
+            ...(namedChecks.length ? { namedChecks } : {}),
             jobId, attempt, objective: String(claimed.objective),
             reservedCredits: Number(claimed.reserved_credit_micros) / 1_000_000,
             goalId: claimed.goal_id ? String(claimed.goal_id) : null,
@@ -428,6 +438,28 @@ export class Orchestrator {
             ...(receipt.patch ? { rebuiltPatch: { sha256: receipt.patch.sha256.toUpperCase(), changedFiles: receipt.patch.changedFiles } } : {}),
           }));
           verificationStepRecorded = true;
+          if (receipt.namedChecks?.length) {
+            this.coordinator.recordAuditNote(jobId, "named_checks", JSON.stringify({ schemaVersion: 1, checks: receipt.namedChecks }));
+          }
+          // A named check that does not hold means the goal is not complete: keep it open, starting from this change.
+          const namedFailure = receipt.namedChecks?.find((check) => !check.passed);
+          if (namedFailure && claimed.goal_id && receipt.checks.every((check) => check.passed)) {
+            const said = `\`${namedFailure.command}\` must ${namedFailure.expectation}, but it ${namedFailure.reason ?? "did not"}${namedFailure.firstErrorLine ? `: ${namedFailure.firstErrorLine}` : ""}`;
+            this.coordinator.recordAuditNote(jobId, "verification_recovery_required", JSON.stringify({
+              schemaVersion: 1, summary: receipt.summary, evidence: receipt.evidence, checks: receipt.checks, namedChecks: receipt.namedChecks,
+              patch: { path: result.patch.path, sha256: result.patch.sha256.toUpperCase() }, authoritativeWorkspaceModified: false,
+            }));
+            const decision: GoalDecision = {
+              status: "continue",
+              summary: `"Complete" was not accepted: a check the goal names did not hold. ${said}.`,
+              evidence: receipt.namedChecks!.map((check) => `${check.command}: ${check.passed ? "held" : check.reason ?? "failed"}`),
+              nextObjective: `The goal is not complete yet: ${said}. Your workspace starts with your last change already applied: do not redo it. Make that check hold, keep every other check the goal names holding, run them all, then report complete.`,
+              remainingCriterion: `${namedFailure.command} ${namedFailure.expectation}`,
+              question: null,
+            };
+            this.coordinator.finishGoalIteration(jobId, decision.summary, result.resultArtifactPath, decision);
+            return this.coordinator.getJob(jobId);
+          }
           // The declared build step regenerated derived files; apply them with the sources.
           if (receipt.passed && receipt.patch) result.patch = receipt.patch;
           if (!receipt.passed) {

@@ -9,6 +9,7 @@ import { formatGoalIterationObjective, withRecordedOwnerAuthorization, type Goal
 import { hasExplicitAttemptRestriction } from "./technical-recovery.ts";
 import { completionCheckObjective, gapAccountedFor } from "./completion-gap.ts";
 import { statedPathLimits } from "./goal-path-limits.ts";
+import { missingDataClaims } from "./named-checks.ts";
 import { classifyFailure, failureHeadline, isModelOrTaskFailure, type ClassifiedFailure } from "./failure-classes.ts";
 import {
   resolveMilestoneGitAuthorization,
@@ -888,6 +889,9 @@ ${failureHeadline(job.outcome)}`;
       this.db.prepare("UPDATE goals SET last_summary=?, last_evidence=?, next_objective=?, question=?, updated_at=? WHERE id=?")
         .run(decision.summary, JSON.stringify(decision.evidence), effectiveNextObjective, decision.question, timestamp, goalId);
       this.goalEvent(goalId, "iteration_completed", { jobId, iteration: job.goal_iteration, decision });
+      // "No data" for a measure is the worker's claim; the completion audit lists it as unverified.
+      const claims = decision.status === "complete" ? missingDataClaims(decision) : [];
+      if (claims.length) this.goalEvent(goalId, "missing_data_claims", { jobId, claims });
       if (decision.status === "blocked") {
         this.recordFailureClass(jobId, [outcome, decision.summary, decision.recovery?.diagnosis].filter(Boolean).join("\n"),
           decision.status, decision.question);

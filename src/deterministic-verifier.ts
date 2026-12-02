@@ -12,6 +12,7 @@ import {
   changedLanguages,
   discoverVerificationChecks,
   isDirectWorkspaceIntegrityCheck,
+  npmCliPath,
   POLICY_RUNNER_TOOLS,
   readBuildStep,
   resolveSandboxTestRunner,
@@ -23,6 +24,7 @@ import {
   withShortTemp,
 } from "./verification-checks.mjs";
 import { captureWorkerPatch } from "./worker-patch.ts";
+import { describeExpectation, evaluateNamedCheck, namedCommandProblem, type NamedCheck } from "./named-checks.ts";
 import { WORKER_RUNTIME_DIRECTORY } from "./worker-runtime-layout.ts";
 
 type Check = ReturnType<typeof discoverVerificationChecks>[number];
@@ -78,6 +80,19 @@ export function failureOutputTail(execution: { stdout?: string; stderr?: string;
   return tail.length > maximumCharacters ? `…${tail.slice(-maximumCharacters)}` : tail;
 }
 
+/** A named command as a check the sandbox runs: the project's own interpreter or tool, never a shell. */
+function namedRunnable(named: NamedCheck): Check {
+  const pytest = named.program === "pytest" || (["python", "python3"].includes(named.program) && named.args[0] === "-m" && named.args[1] === "pytest");
+  const args = named.program === "pytest" ? ["-m", "pytest", ...named.args] : named.args;
+  const executable = pytest ? "python"
+    : named.program === "node" ? process.execPath
+    : named.program === "npm" ? process.execPath
+    : named.program;
+  return { tool: pytest ? "pytest" : named.program === "go" || named.program === "dotnet" ? named.program : "named-check",
+    kind: "named-check", command: named.command, executable,
+    args: named.program === "npm" ? [npmCliPath(), ...args] : args } as unknown as Check;
+}
+
 export class DeterministicVerifier implements VerificationDriver {
   private readonly options: { config: string; artifactRoot: string; runtimeHomeRoot: string; projectRoot: string;
     maximumRuntimeSeconds?: number; maximumIdleSeconds?: number };
@@ -130,9 +145,12 @@ export class DeterministicVerifier implements VerificationDriver {
         context.signal.throwIfAborted();
         context.heartbeat();
         // Policy runners (pytest, go, dotnet) get a short, fresh temp folder per check.
-        const temporary = POLICY_RUNNER_TOOLS.has(original.tool)
+        const namedCheck = (original as { kind?: string }).kind === "named-check";
+        const temporary = POLICY_RUNNER_TOOLS.has(original.tool) || namedCheck
           ? freshFolder(join(workspaceRuntimeFolder(workspace), `t${++checkNumber}`)) : null;
-        const { check, environment: temporaryEnvironment } = temporary ? withShortTemp(original, temporary) : { check: original, environment: {} };
+        const { check, environment: temporaryEnvironment } = !temporary ? { check: original, environment: {} }
+          : POLICY_RUNNER_TOOLS.has(original.tool) ? withShortTemp(original, temporary)
+          : { check: original, environment: { TMP: temporary, TEMP: temporary, TMPDIR: temporary } };
         try {
           // Strip host Cursor NODE_OPTIONS (--require path-verifier under C:\) so
           // nested Node in the Codex Windows sandbox does not EPERM on lstat('C:\\').
@@ -177,22 +195,44 @@ export class DeterministicVerifier implements VerificationDriver {
           if (!await runCheck(check)) break;
         }
       }
-      const passed = outcomes.some((check) => check.kind !== "build") && outcomes.every((check) => check.passed);
+      const checksPassed = outcomes.some((check) => check.kind !== "build") && outcomes.every((check) => check.passed);
+      // The commands the goal itself names, each compared with what the goal says it should do.
+      const namedResults: NonNullable<VerificationReceipt["namedChecks"]> = [];
+      if (checksPassed) {
+        for (const named of context.namedChecks ?? []) {
+          const expectation = describeExpectation(named.expectation);
+          const problem = namedCommandProblem(named.command, workspace);
+          if (problem) {
+            namedResults.push({ command: named.command, expectation, passed: false, reason: `could not run (${problem})`, firstErrorLine: problem, couldNotRun: true });
+            continue;
+          }
+          const { execution } = await executeCheck(namedRunnable(named), workspace);
+          const outcome = evaluateNamedCheck(named.expectation, execution as Parameters<typeof evaluateNamedCheck>[1]);
+          namedResults.push({ command: named.command, expectation, passed: outcome.passed, reason: outcome.reason,
+            firstErrorLine: outcome.firstErrorLine, couldNotRun: outcome.couldNotRun });
+          raw.push(execution);
+        }
+      }
+      const namedFailure = namedResults.find((check) => !check.passed);
+      const passed = checksPassed && !namedFailure;
       const projectTestsRan = outcomes.some((check) => check.kind === "project-tests");
       // No declared policy: suggest one for the test setup found, dry-run on an unchanged copy.
       // The suggestion only informs the owner; it never gates this patch and is never written.
       const suggestion = passed && !projectTestsRan ? suggestVerifyPolicy(this.options.projectRoot) : null;
       const suggestedPolicy = suggestion ? { ...suggestion, dryRun: await this.dryRunSuggestion(suggestion, workspace, executeCheck) } : null;
-      const summary = !passed
+      const summary = namedFailure && checksPassed
+        ? `Named check ${namedFailure.command} did not hold: it ${namedFailure.reason}${namedFailure.firstErrorLine ? ` (${namedFailure.firstErrorLine})` : ""}.`
+        : !passed
         ? `${outcomes.find((check) => !check.passed)?.command ?? "Verification"} failed; the patch was not applied.`
         : projectTestsRan
           ? `${outcomes.length} independent ordinary-software check${outcomes.length === 1 ? "" : "s"} passed, including project tests.`
           : integrityOnlySummary(patch?.changedPaths) + (suggestedPolicy ? ` ${suggestionSummary(suggestedPolicy, suggestedPolicy.dryRun)}` : "");
       const rebuilt = patch !== result.patch ? patch : undefined;
-      writeFileSync(evidencePath, JSON.stringify({ schemaVersion: 1, modelInvoked: false, passed, projectTestsRan, summary, checks: outcomes,
+      writeFileSync(evidencePath, JSON.stringify({ schemaVersion: 1, modelInvoked: false, passed, projectTestsRan, summary, checks: outcomes, namedChecks: namedResults,
         suggestedPolicy, rebuiltPatch: rebuilt ? { path: rebuilt.path, sha256: rebuilt.sha256, changedFiles: rebuilt.changedFiles } : null,
         executions: raw }, null, 2));
       return { passed, projectTestsRan, summary, evidence: [evidencePath], checks: outcomes, ...(rebuilt ? { patch: rebuilt } : {}),
+        ...(namedResults.length ? { namedChecks: namedResults } : {}),
         ...(suggestedPolicy ? { suggestedPolicy } : {}) };
     } finally {
       rmSync(runtimeHome, { recursive: true, force: true });
