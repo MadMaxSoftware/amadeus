@@ -1,6 +1,6 @@
 import { withLongHaulRecoveryGuidance, withRecordedOwnerAuthorization, withStepDownGuidance } from "./goal-protocol.ts";
 import { execFileSync } from "node:child_process";
-import { readFileSync, mkdtempSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import { readFileSync, mkdtempSync, writeFileSync, rmSync, existsSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -65,6 +65,14 @@ function refreshCursorContainmentExecutable(config: Record<string, unknown>): vo
       .split(/\r?\n/).map((line) => line.trim()).find((line) => line && existsSync(line));
     if (candidate) config.containmentExecutable = resolve(candidate);
   } catch { /* Cursor remains unavailable and routing records the fallback. */ }
+}
+
+/** Whether this folder's file system treats names that differ only in letter case as the same file. */
+function fileSystemIgnoresCase(folder: string | null | undefined): boolean {
+  if (!folder) return process.platform === "win32" || process.platform === "darwin";
+  const swapped = folder.replace(/[A-Za-z]/g, (letter) => letter === letter.toLowerCase() ? letter.toUpperCase() : letter.toLowerCase());
+  if (swapped === folder) return process.platform === "win32" || process.platform === "darwin";
+  try { return statSync(swapped).ino === statSync(folder).ino; } catch { return false; }
 }
 
 function assertStageWrites(stage: PreparedGoalStage, workerConfigPath: string): void {
@@ -199,6 +207,9 @@ function main(): Promise<void> {
         maximumChangedFiles: stage?.stage.maximumChangedFiles ?? operations.admissionLimits.maximumChangedFiles,
         maximumChangedLines: stage?.stage.maximumChangedLines ?? operations.admissionLimits.maximumChangedLines,
         patchPolicy: stage?.stage.patchPolicy ?? "apply",
+        // Writable paths given explicitly replace limits read from the goal's prose.
+        explicitWritablePaths: JSON.parse(readFileSync(stageConfig, "utf8")).writableWorkspacePaths ?? [],
+        caseInsensitiveFileSystem: fileSystemIgnoresCase(projectRoot),
         ...(stage?.stage.role === "development" && selectedRoute?.provider !== "software" ? {
           verifier: new DeterministicVerifier({
             // Verification is always executed by the local Codex sandbox as
@@ -327,7 +338,18 @@ function main(): Promise<void> {
           const stageConfig = join(temporaryRoot, "worker.json");
           try {
             let selected = currentWorker;
-            if (worker.developmentMode && stage.stage.role === "development") {
+            // An owner-approved scope hold applies its already-verified patch: no model, no routing.
+            const heldGoal = coordinator.getGoal(goalId);
+            const heldApply = heldGoal.current_job_id ? coordinator.approvedHeldPatch(String(heldGoal.current_job_id)) : null;
+            if (heldApply) {
+              selectedRoute = { provider: "software", model: null, reasoningEffort: "none",
+                reason: "Apply the owner-approved held patch, already verified; no model call.", financialBasis: "no-model",
+                routingPolicy: "balanced-quality", taskClass: "deterministic", capabilityTier: "software",
+                capabilitySignals: ["owner-approved held patch"], localModelCandidate: false };
+              softwareCompletesGoal = false;
+              coordinator.recordAuditNote(String(heldGoal.current_job_id), "route_selected", JSON.stringify({ ...selectedRoute,
+                heldJobId: heldApply.heldJobId, catalogSource: "not needed", allowanceComparison: "unavailable" }));
+            } else if (worker.developmentMode && stage.stage.role === "development") {
               const descriptor = JSON.parse(readFileSync(packagePath, "utf8"));
               const goal = coordinator.getGoal(goalId);
               const job = coordinator.getJob(String(goal.current_job_id));

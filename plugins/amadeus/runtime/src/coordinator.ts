@@ -7,6 +7,9 @@ import { DEFAULT_USAGE_LIMIT_WAIT_MS, detectUsageLimit, type UsageLimit } from "
 import { estimateCreditMicros, lunaRateCard, validateUsage, type CodexUsage } from "./usage-accounting.ts";
 import { formatGoalIterationObjective, withRecordedOwnerAuthorization, type GoalDecision } from "./goal-protocol.ts";
 import { hasExplicitAttemptRestriction } from "./technical-recovery.ts";
+import { completionCheckObjective, gapAccountedFor } from "./completion-gap.ts";
+import { statedPathLimits } from "./goal-path-limits.ts";
+import { classifyFailure, failureHeadline, isModelOrTaskFailure, type ClassifiedFailure } from "./failure-classes.ts";
 import {
   resolveMilestoneGitAuthorization,
   type GoalGitApproval,
@@ -97,11 +100,15 @@ export class Coordinator {
     const windowStart = events.filter((event) => event.kind === "answered" || event.kind === "progress_limit_reset")
       .at(-1)?.created_at as string | undefined;
     const decisions = new Map<string, string>();
+    const decisionDetails = new Map<string, { summary?: string; question?: string | null }>();
     for (const event of events) {
       if (event.kind !== "iteration_completed" && event.kind !== "iteration_recovered") continue;
       try {
-        const detail = JSON.parse(String(event.detail)) as { jobId?: string; decision?: { status?: string } };
-        if (detail.jobId) decisions.set(detail.jobId, String(detail.decision?.status ?? ""));
+        const detail = JSON.parse(String(event.detail)) as { jobId?: string; decision?: { status?: string; summary?: string; question?: string | null } };
+        if (detail.jobId) {
+          decisions.set(detail.jobId, String(detail.decision?.status ?? ""));
+          decisionDetails.set(detail.jobId, { summary: detail.decision?.summary, question: detail.decision?.question ?? null });
+        }
       } catch { /* malformed history is ignored rather than counted */ }
     }
     const jobs = this.db.prepare(`
@@ -112,13 +119,22 @@ export class Coordinator {
     const counted = jobs.filter((job) => !(job.status === "failed" && detectUsageLimit(String(job.outcome ?? ""))));
     const failed = (job: typeof jobs[number]) => job.status !== "completed" || decisions.get(job.id) === "blocked";
     const progressed = (job: typeof jobs[number]) => Number(job.applied) === 1 || decisions.get(job.id) === "complete";
-    const streak = (test: (job: typeof jobs[number]) => boolean) => {
+    const classOf = (job: typeof jobs[number]) => this.failureClassOf(job.id, job.outcome, decisions.get(job.id), decisionDetails.get(job.id));
+    const streak = (list: typeof jobs, test: (job: typeof jobs[number]) => boolean) => {
       let count = 0;
-      for (const job of counted) { if (!test(job)) break; count += 1; }
+      for (const job of list) { if (!test(job)) break; count += 1; }
       return count;
     };
-    const consecutiveFailures = streak(failed);
-    const consecutiveWithoutChange = streak((job) => !progressed(job));
+    // Failures that are not the model's (coordinator, config, sign-in, sandbox) neither count nor break the streak.
+    const modelOrTask = counted.filter((job) => !failed(job) || isModelOrTaskFailure(classOf(job).failureClass));
+    const consecutiveFailures = streak(modelOrTask, failed);
+    const consecutiveWithoutChange = streak(counted, (job) => !progressed(job));
+    // The same non-model problem again and again: stop with its plain cause instead of looping.
+    const newestFailure = counted[0] && failed(counted[0]) && !isModelOrTaskFailure(classOf(counted[0]).failureClass) ? counted[0] : null;
+    const repeatKey = (job: typeof jobs[number]) => `${classOf(job).failureClass}
+${failureHeadline(job.outcome)}`;
+    const sameEnvironmentFailures = newestFailure
+      ? streak(counted, (job) => failed(job) && repeatKey(job) === repeatKey(newestFailure)) : 0;
     const since = new Date(this.clock().getTime() - 24 * 60 * 60 * 1000).toISOString();
     const routes = this.db.prepare(`
       SELECT e.detail FROM events e JOIN jobs j ON j.id=e.job_id
@@ -130,6 +146,8 @@ export class Coordinator {
     }).length;
     const reason = consecutiveFailures >= limits.consecutiveFailures
       ? `${consecutiveFailures} attempts in a row failed or ended blocked`
+      : newestFailure && sameEnvironmentFailures >= limits.consecutiveFailures
+        ? `${sameEnvironmentFailures} attempts in a row hit the same ${classOf(newestFailure).label} problem, which is not the model's fault, so a stronger model would not help: ${failureHeadline(newestFailure.outcome)}. Fix that cause, then reply to continue`
       : consecutiveWithoutChange >= limits.consecutiveWithoutChange
         ? `${consecutiveWithoutChange} iterations in a row produced no applied change`
         : aiCallsLast24h >= limits.aiCallsPer24h
@@ -139,6 +157,25 @@ export class Coordinator {
   }
 
   /** Stop automatic continuation and ask the owner; returns true when the guard tripped. */
+  /** The class recorded when a job failed, or classified now from its outcome and decision. */
+  private failureClassOf(jobId: string, outcome: string | null, decisionStatus?: string,
+    decision?: { summary?: string; question?: string | null }): ClassifiedFailure {
+    const row = this.db.prepare("SELECT detail FROM events WHERE job_id=? AND kind='failure_classified' ORDER BY sequence DESC LIMIT 1")
+      .get(jobId) as { detail: string } | undefined;
+    if (row) {
+      try { return JSON.parse(JSON.parse(row.detail).detail) as ClassifiedFailure; } catch { /* reclassify below */ }
+    }
+    return classifyFailure({ text: [outcome, decision?.summary].filter(Boolean).join("\n"), decisionStatus, question: decision?.question });
+  }
+
+  /** Record why a job failed, so routing and the progress guard read one answer. */
+  private recordFailureClass(jobId: string, text: string, decisionStatus?: string, question?: string | null): ClassifiedFailure {
+    const classified = classifyFailure({ text, decisionStatus, question });
+    this.event(jobId, "failure_classified", { detail: JSON.stringify({ schemaVersion: 1, ...classified,
+      headline: failureHeadline(text) }) });
+    return classified;
+  }
+
   private stopIfNoProgressLocked(goalId: string): boolean {
     const guard = this.progressGuard(goalId);
     if (!guard.stop) return false;
@@ -684,6 +721,78 @@ export class Coordinator {
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
 
+  /** The goal's write limits: those stated in its boundaries plus any the owner widened after a scope hold. */
+  goalPathLimits(goalId: string): string[] | null {
+    const stated = statedPathLimits(String(this.getGoal(goalId).constraints_text ?? "")) ?? [];
+    const widened = this.goalEvents(goalId).filter((event) => event.kind === "path_limits_widened")
+      .flatMap((event) => { try { return JSON.parse(String(event.detail)).paths as string[]; } catch { return []; } });
+    const all = [...new Set([...stated, ...widened])].sort();
+    return all.length ? all : null;
+  }
+
+  /**
+   * Verified work changed files outside the stated limits. That is a scope
+   * mismatch, not a model failure: the patch is kept, no model runs again, and
+   * the owner gets one line and one action (apply as is, or widen and apply).
+   */
+  holdScopeMismatch(jobId: string, input: { outcome: string; resultArtifactPath?: string; decision: GoalDecision;
+    patch: Record<string, unknown>; limits: string[]; outsideLimits: string[]; question: string; nearMisses: unknown[] }): Record<string, unknown> {
+    const detail = `Verified patch held for approval: ${input.outsideLimits.length} changed file${input.outsideLimits.length === 1 ? " is" : "s are"} outside the goal's stated limits.`;
+    this.recordAuditNote(jobId, "scope_mismatch_held", JSON.stringify({ schemaVersion: 1, outcome: input.outcome,
+      decision: input.decision, patch: input.patch, limits: input.limits, outsideLimits: input.outsideLimits,
+      nearMisses: input.nearMisses, verified: true, authoritativeWorkspaceModified: false }));
+    this.event(jobId, "failure_classified", { detail: JSON.stringify({ schemaVersion: 1, failureClass: "scope-mismatch",
+      label: "changed files outside the stated limits", route: "ask-owner", matched: "outside the stated limits", headline: detail }) });
+    return this.finishGoalIteration(jobId, detail, input.resultArtifactPath, {
+      status: "needs_approval", summary: detail, evidence: input.outsideLimits.map((path) => `Outside the limits: ${path}`),
+      nextObjective: null, question: input.question,
+    });
+  }
+
+  /** The newest scope hold for this goal that has not been approved yet. */
+  private pendingScopeHold(goalId: string): { jobId: string; held: Record<string, any> } | null {
+    const events = this.goalEvents(goalId);
+    const approved = new Set(events.filter((event) => event.kind === "held_patch_approved")
+      .map((event) => { try { return String(JSON.parse(String(event.detail)).heldJobId); } catch { return ""; } }));
+    const latest = events.filter((event) => event.kind === "iteration_completed").at(-1);
+    if (!latest) return null;
+    const jobId = String(JSON.parse(String(latest.detail)).jobId);
+    if (approved.has(jobId)) return null;
+    const note = this.events(jobId).filter((event) => event.kind === "scope_mismatch_held").at(-1);
+    if (!note) return null;
+    return { jobId, held: JSON.parse(JSON.parse(String(note.detail)).detail) };
+  }
+
+  /** Apply the held, already-verified patch, optionally widening the limits to its paths. No model runs. */
+  approveHeldPatch(goalId: string, options: { widenLimits?: boolean } = {}): Record<string, unknown> {
+    const goal = this.getGoal(goalId);
+    const pending = goal.status === "waiting_approval" ? this.pendingScopeHold(goalId) : null;
+    if (!pending) throw new Error("No held patch is waiting for approval on this goal");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (options.widenLimits) this.goalEvent(goalId, "path_limits_widened", { heldJobId: pending.jobId, paths: pending.held.outsideLimits });
+      this.db.prepare("UPDATE goals SET status='active', question=NULL, goal_revision=goal_revision+1, updated_at=? WHERE id=?").run(this.now(), goalId);
+      const job = this.enqueueGoalIterationLocked(goalId, `Apply the held, already-verified patch from job ${pending.jobId} without a model run.`);
+      this.goalEvent(goalId, "held_patch_approved", { heldJobId: pending.jobId, applyJobId: job ? String(job.id) : null,
+        widenedLimits: options.widenLimits === true, patch: pending.held.patch });
+      this.db.exec("COMMIT");
+      return this.getGoal(goalId);
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+  }
+
+  /** For a job queued by approveHeldPatch: the held patch and decision it applies. */
+  approvedHeldPatch(jobId: string): { heldJobId: string; outcome: string; decision: GoalDecision; patch: Record<string, any> } | null {
+    const job = this.getJob(jobId);
+    if (!job.goal_id) return null;
+    const approval = this.goalEvents(String(job.goal_id)).filter((event) => event.kind === "held_patch_approved")
+      .map((event) => JSON.parse(String(event.detail))).find((detail) => detail.applyJobId === jobId);
+    if (!approval) return null;
+    const note = this.events(String(approval.heldJobId)).filter((event) => event.kind === "scope_mismatch_held").at(-1);
+    if (!note) return null;
+    const held = JSON.parse(JSON.parse(String(note.detail)).detail);
+    return { heldJobId: String(approval.heldJobId), outcome: String(held.outcome), decision: held.decision, patch: held.patch };
+  }
+
   answerGoal(id: string, answer: string): Record<string, unknown> {
     if (!answer.trim()) throw new Error("answer is required");
     const goal = this.getGoal(id);
@@ -748,6 +857,29 @@ export class Coordinator {
     const effectiveNextObjective = vagueContinuation
       ? `Completion audit for the persistent goal. Check every success criterion against current authoritative code, tests, and saved evidence. Implement and verify all remaining directly related in-scope work as one coherent milestone. Complete the goal if every criterion is evidenced; otherwise continue only with one exact unmet criterion and the implementation-and-verification work needed to close it. Legacy or vague reported gap: ${decision.remainingCriterion ?? decision.nextObjective}`
       : decision.nextObjective;
+    // "complete" must account for the last gap an earlier iteration recorded in this stream.
+    let gapCheck: { remainingCriterion: string; recordedByJobId: string; alreadyFlagged: boolean } | null = null;
+    if (decision.status === "complete") {
+      const history = this.goalEvents(goalId);
+      // A "complete" that was held for a completion check did not close the stream.
+      const heldJobs = new Set(history.filter((event) => event.kind === "completion_gap_unaccounted")
+        .map((event) => { try { return String(JSON.parse(String(event.detail)).jobId); } catch { return ""; } }));
+      for (const event of [...history].reverse()) {
+        if (event.kind === "stream_advanced") break;
+        if (event.kind !== "iteration_completed") continue;
+        try {
+          const detail = JSON.parse(String(event.detail));
+          if (detail.decision?.status === "complete" && heldJobs.has(String(detail.jobId))) continue;
+          if (detail.decision?.status === "complete") break;
+          const gap = typeof detail.decision?.remainingCriterion === "string" ? detail.decision.remainingCriterion.trim() : "";
+          if (!gap) continue;
+          const alreadyFlagged = history.some((flag) => flag.kind === "completion_gap_unaccounted"
+            && Number(flag.sequence) > Number(event.sequence) && JSON.parse(String(flag.detail)).remainingCriterion === gap);
+          if (!gapAccountedFor(gap, decision)) gapCheck = { remainingCriterion: gap, recordedByJobId: String(detail.jobId), alreadyFlagged };
+          break;
+        } catch { /* unreadable history states no gap */ }
+      }
+    }
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db.prepare("UPDATE jobs SET status='completed', outcome=?, result_artifact_path=?, heartbeat_at=NULL, lease_expires_at=NULL, stop_requested=0, reservation_released_at=?, updated_at=? WHERE id=?")
@@ -756,10 +888,22 @@ export class Coordinator {
       this.db.prepare("UPDATE goals SET last_summary=?, last_evidence=?, next_objective=?, question=?, updated_at=? WHERE id=?")
         .run(decision.summary, JSON.stringify(decision.evidence), effectiveNextObjective, decision.question, timestamp, goalId);
       this.goalEvent(goalId, "iteration_completed", { jobId, iteration: job.goal_iteration, decision });
+      if (decision.status === "blocked") {
+        this.recordFailureClass(jobId, [outcome, decision.summary, decision.recovery?.diagnosis].filter(Boolean).join("\n"),
+          decision.status, decision.question);
+      }
       if (vagueContinuation) this.goalEvent(goalId, "completion_audit_queued", { jobId, reportedNextObjective: decision.nextObjective,
         reportedRemainingCriterion: decision.remainingCriterion ?? null, effectiveNextObjective });
       const interrupted = ["paused", "stopped"].includes(String(goal.status));
-      if (!interrupted && decision.status === "complete" && Number(goal.continuous_development) === 1 && decision.nextStreamObjective?.trim()) {
+      if (gapCheck) {
+        // Flag it; the first time, keep the goal open for one completion check instead of completing.
+        this.goalEvent(goalId, "completion_gap_unaccounted", { jobId, ...gapCheck, acceptedWithDiscrepancy: gapCheck.alreadyFlagged });
+      }
+      if (!interrupted && gapCheck && !gapCheck.alreadyFlagged) {
+        const check = completionCheckObjective(gapCheck.remainingCriterion);
+        this.db.prepare("UPDATE goals SET status='active', current_job_id=NULL, next_objective=?, updated_at=? WHERE id=?").run(check, timestamp, goalId);
+        if (!this.stopIfNoProgressLocked(goalId)) this.enqueueGoalIterationLocked(goalId, check);
+      } else if (!interrupted && decision.status === "complete" && Number(goal.continuous_development) === 1 && decision.nextStreamObjective?.trim()) {
         const next = decision.nextStreamObjective.trim();
         this.db.prepare("UPDATE goals SET status='active', current_job_id=NULL, next_objective=?, updated_at=? WHERE id=?")
           .run(next, timestamp, goalId);
@@ -1461,6 +1605,7 @@ export class Coordinator {
     const timestamp = this.now();
     this.db.prepare("UPDATE jobs SET status=?, outcome=?, result_artifact_path=?, heartbeat_at=NULL, lease_expires_at=NULL, stop_requested=0, reservation_released_at=?, updated_at=? WHERE id=?")
       .run(status, outcome.trim(), resultArtifactPath ?? null, timestamp, timestamp, id);
+    if (status === "failed") this.recordFailureClass(id, outcome);
     const usageLimit = job.goal_id && status === "failed" ? detectUsageLimit(outcome, this.clock()) : null;
     if (job.goal_id && usageLimit && this.pauseForUsageLimit(String(job.goal_id), id, usageLimit)) {
       this.event(id, status, { outcome: outcome.trim(), resultArtifactPath: resultArtifactPath ?? null, usageLimited: true });

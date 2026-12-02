@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { Coordinator } from "./coordinator.ts";
-import { pathsOutsideLimits, statedPathLimits } from "./goal-path-limits.ts";
+import { nearMissLimit, pathsOutsideLimits } from "./goal-path-limits.ts";
 import type { CodexUsage } from "./usage-accounting.ts";
 import type { GoalDecision } from "./goal-protocol.ts";
 import { listDirtyPaths, type MilestoneGitResult } from "./milestone-git.ts";
@@ -17,6 +19,8 @@ export type PatchArtifact = {
   changedPaths?: string[];
   /** Untracked test-runner and tool output removed from the workspace before capture. */
   removedToolOutput?: string[];
+  /** New hidden folders of worker notes the task never named; left out of the patch. */
+  leftOutScratch?: string[];
 };
 
 export type WorkerResult = {
@@ -103,6 +107,15 @@ export type VerificationReceipt = {
     outputTail?: string }>;
   /** Re-captured after the project's declared build step; applied instead of the worker's own patch. */
   patch?: PatchArtifact;
+  /**
+   * When the project declares no test policy: the policy Amadeus suggests for the test setup it
+   * found, and its dry run on an unchanged copy. Informational only; never gates the patch.
+   */
+  suggestedPolicy?: {
+    setups: Array<{ setup: string; evidence: string }>;
+    files: Array<{ path: string; json?: unknown; merge?: unknown }>;
+    dryRun: { passed: boolean; checks: VerificationReceipt["checks"]; error?: string; cached?: boolean };
+  };
 };
 
 export interface VerificationDriver {
@@ -122,6 +135,13 @@ export class UntrustedWorkerReceiptError extends Error {
     this.name = "UntrustedWorkerReceiptError";
     this.partialResult = partialResult;
   }
+}
+
+/** A held patch must still be byte-for-byte the patch that was verified. */
+function assertHeldPatchIntact(patch: Record<string, any>): void {
+  const bytes = readFileSync(String(patch.path));
+  const actual = createHash("sha256").update(bytes).digest("hex").toUpperCase();
+  if (actual !== String(patch.sha256).toUpperCase()) throw new Error("The held patch changed since it was verified; it was not applied");
 }
 
 export class Orchestrator {
@@ -146,6 +166,10 @@ export class Orchestrator {
     }) => Promise<MilestoneGitResult | void> | MilestoneGitResult | void;
     /** Authoritative project root used only to snapshot pre-apply dirty paths for safe milestone Git. */
     milestoneProjectRoot?: string;
+    /** Writable paths the owner gave explicitly; they replace limits read from prose. */
+    explicitWritablePaths?: string[];
+    /** Whether the project's file system ignores letter case (default true). */
+    caseInsensitiveFileSystem?: boolean;
   };
 
   constructor(
@@ -174,6 +198,8 @@ export class Orchestrator {
         decisionStatus: GoalDecision["status"];
       }) => Promise<MilestoneGitResult | void> | MilestoneGitResult | void;
       milestoneProjectRoot?: string;
+      explicitWritablePaths?: string[];
+      caseInsensitiveFileSystem?: boolean;
     } = {},
   ) {
     this.coordinator = coordinator;
@@ -229,7 +255,12 @@ export class Orchestrator {
       const goalIteration = claimed.goal_iteration === null || claimed.goal_iteration === undefined ? null : Number(claimed.goal_iteration);
       // A recovery after failed verification starts from the rejected change instead of redoing it.
       const seedPatch = claimed.goal_id && goalIteration ? this.coordinator.recoverySeedPatch(String(claimed.goal_id), goalIteration) : null;
-      const result = await this.worker.run({
+      // An owner-approved scope hold applies its already-verified patch: no model runs.
+      const heldApproval = claimed.goal_id ? this.coordinator.approvedHeldPatch(jobId) : null;
+      if (heldApproval) assertHeldPatchIntact(heldApproval.patch);
+      const result: WorkerResult = heldApproval
+        ? { outcome: heldApproval.outcome, patch: heldApproval.patch as PatchArtifact, goalDecision: heldApproval.decision }
+        : await this.worker.run({
         jobId,
         attempt,
         objective: String(claimed.objective),
@@ -255,8 +286,10 @@ export class Orchestrator {
         }
         return this.coordinator.getJob(jobId);
       }
-      if (result.usage && result.providerUsage) throw new Error("Worker returned conflicting usage receipts");
-      if (result.usage) {
+      if (!heldApproval && result.usage && result.providerUsage) throw new Error("Worker returned conflicting usage receipts");
+      if (heldApproval) {
+        // Nothing ran, so there is no usage to account for.
+      } else if (result.usage) {
         this.coordinator.recordUsage({
           jobId,
           attempt,
@@ -328,39 +361,10 @@ export class Orchestrator {
           this.coordinator.finish(jobId, "failed", detail, result.resultArtifactPath);
           return this.coordinator.getJob(jobId);
         }
-        // Files outside the goal's stated path limits are flagged before anything is
-        // verified or applied; the change is held, and a recovery starts from it.
-        const limits = claimed.goal_id
-          ? statedPathLimits(String(this.coordinator.getGoal(String(claimed.goal_id)).constraints_text ?? "")) ?? []
-          : [];
-        const outsideLimits = pathsOutsideLimits(result.patch.changedPaths ?? [], limits);
-        if (outsideLimits.length) {
-          const shown = outsideLimits.slice(0, 20).join(", ") + (outsideLimits.length > 20 ? ` and ${outsideLimits.length - 20} more` : "");
-          const detail = `Patch held before verification or apply: ${outsideLimits.length} changed file${outsideLimits.length === 1 ? " is" : "s are"} outside the goal's stated limits (${limits.join(", ")}): ${shown}.`;
-          this.coordinator.recordAuditNote(jobId, "paths_outside_goal_limits", JSON.stringify({
-            schemaVersion: 1, limits, outsideLimits, patch: { path: result.patch.path, sha256: result.patch.sha256.toUpperCase() },
-            authoritativeWorkspaceModified: false,
-          }));
-          // The recovery iteration's workspace is seeded with this patch, so only the stray files need undoing.
-          this.coordinator.recordAuditNote(jobId, "verification_recovery_required", JSON.stringify({
-            schemaVersion: 1, summary: detail, evidence: [result.patch.path], checks: [],
-            patch: { path: result.patch.path, sha256: result.patch.sha256.toUpperCase() },
-            authoritativeWorkspaceModified: false,
-          }));
-          const decision: GoalDecision = {
-            status: "blocked",
-            summary: detail,
-            evidence: [`Files outside the goal's limits: ${outsideLimits.join(", ")}`],
-            nextObjective: null,
-            question: null,
-            recovery: {
-              diagnosis: detail,
-              nextObjective: `Your workspace starts with the held change already applied: do not redo it. Undo every change outside ${limits.join(", ")} (restore changed files, delete new ones), keep the work inside those limits, rerun the focused tests, then resume the original milestone.`,
-              scope: "same-approved-scope",
-            },
-          };
-          this.coordinator.finishGoalIteration(jobId, detail, result.resultArtifactPath, decision);
-          return this.coordinator.getJob(jobId);
+        if (result.patch.leftOutScratch?.length) {
+          // Flagged, and kept out of the patch: hidden scratch folders the task never named.
+          this.coordinator.recordAuditNote(jobId, "patch_files_left_out", JSON.stringify({ schemaVersion: 1,
+            reason: "new hidden folders the task did not name (worker scratch notes)", folders: result.patch.leftOutScratch }));
         }
         if (result.patch.changedFiles > (this.options.maximumChangedFiles ?? Infinity)
           || result.patch.changedLines > (this.options.maximumChangedLines ?? Infinity)) {
@@ -403,7 +407,7 @@ export class Orchestrator {
             applied: false,
           });
         } else {
-        if (this.options.verifier) {
+        if (this.options.verifier && !heldApproval) {
           this.coordinator.recordAuditNote(jobId, "route_step_started", JSON.stringify({
             schemaVersion: 1, step: "verify", provider: "software", model: null,
             financialBasis: "no-model", reason: "Independently verify the isolated change before authoritative apply.",
@@ -455,6 +459,26 @@ export class Orchestrator {
             } else {
               this.coordinator.finish(jobId, "failed", detail, result.resultArtifactPath);
             }
+            return this.coordinator.getJob(jobId);
+          }
+        }
+        // Verified work that reaches outside the stated limits is a scope mismatch, not a
+        // model failure: keep the patch, run no model again, and ask the owner once.
+        if (claimed.goal_id && !heldApproval) {
+          const explicit = (this.options.explicitWritablePaths ?? []).filter((path) => path && path !== ".");
+          const limits = explicit.length ? explicit : this.coordinator.goalPathLimits(String(claimed.goal_id)) ?? [];
+          const outsideLimits = pathsOutsideLimits(result.patch.changedPaths ?? [], limits,
+            { caseInsensitive: this.options.caseInsensitiveFileSystem ?? true });
+          if (outsideLimits.length) {
+            const nearMisses = outsideLimits.map((path) => ({ path, nearMiss: nearMissLimit(path, limits, { caseInsensitive: true }) }));
+            const limitText = `${limits.length === 1 ? "limit" : "limits"} ${limits.join(", ")}`;
+            const differences = nearMisses.slice(0, 10).map(({ path, nearMiss }) => nearMiss
+              ? `${path} differs from the stated limit ${nearMiss.limit} only by ${nearMiss.kind}, likely a parsing error (${nearMiss.kind}) rather than an out-of-scope write`
+              : `${path} is outside the stated ${limitText}`).join("; ") + (outsideLimits.length > 10 ? `; and ${outsideLimits.length - 10} more` : "");
+            const question = `Verified patch held: ${differences}. Call apply_held_patch to apply it as is, or apply_held_patch with widenLimits:true to also widen the limit to ${outsideLimits.length === 1 ? "this path" : "these paths"}.`;
+            this.coordinator.holdScopeMismatch(jobId, { outcome: result.outcome, resultArtifactPath: result.resultArtifactPath,
+              decision: result.goalDecision!, patch: { ...result.patch, sha256: result.patch.sha256.toUpperCase() },
+              limits, outsideLimits, question, nearMisses });
             return this.coordinator.getJob(jobId);
           }
         }

@@ -10,6 +10,8 @@
  * - model-quality: the work itself was wrong or incomplete; the only class that
  *   may raise the tier, and only for the next step.
  * - task-ambiguity: the goal needs the owner's answer; no stronger model helps.
+ * - scope-mismatch: verified work touched files outside the stated limits; the
+ *   patch is kept for the owner to approve, and no model runs again.
  * - unclassified: nothing recognisable; treated as a possible model failure for
  *   the owner-question pause, but never a reason to escalate.
  *
@@ -19,7 +21,7 @@
 import { detectUsageLimit } from "./provider-limits.ts";
 
 export type FailureClass = "coordinator-defect" | "environment-config" | "auth-sign-in" | "sandbox-isolation"
-  | "provider-outage-limit" | "model-quality" | "task-ambiguity" | "unclassified";
+  | "provider-outage-limit" | "model-quality" | "task-ambiguity" | "scope-mismatch" | "unclassified";
 
 export type FailureRoute = "retry-cheapest" | "sideways" | "step-up" | "ask-owner";
 
@@ -31,6 +33,7 @@ export const FAILURE_ROUTE: Record<FailureClass, FailureRoute> = {
   "provider-outage-limit": "sideways",
   "model-quality": "step-up",
   "task-ambiguity": "ask-owner",
+  "scope-mismatch": "ask-owner",
   "unclassified": "retry-cheapest",
 };
 
@@ -42,6 +45,7 @@ export const FAILURE_LABEL: Record<FailureClass, string> = {
   "provider-outage-limit": "provider outage or usage limit",
   "model-quality": "model work quality",
   "task-ambiguity": "unclear task",
+  "scope-mismatch": "changed files outside the stated limits",
   "unclassified": "unrecognised failure",
 };
 
@@ -57,7 +61,8 @@ const RULES: Array<[FailureClass, RegExp]> = [
   ["environment-config", /\brequires an existing absolute\b|harness is unavailable|\bstale (?:worker )?config|points? (?:at|into) a (?:removed|deleted|missing|older)|removed [\d.]+ (?:\w+ )?install|\bENOENT\b|no such file or directory|cannot find (?:module|the path|path)|is not recognized as an internal or external command|command not found|executable (?:was )?not found|\bnot configured\b|missing (?:dependency|executable|runtime)|version mismatch/i],
   ["coordinator-defect", /Worker repository is not clean|verify step (?:rejected|failed)[^.]*not clean|\b(?:TypeError|ReferenceError|SyntaxError|RangeError)\b|Cannot read propert(?:y|ies) of|is not a function|is not iterable|SQLITE_\w+|database is locked|\bjob is (?:already terminal|not (?:a running|the goal's current))|no trustworthy structured decision|coordinator (?:bug|defect|error)|internal (?:error|defect)/i],
   ["sandbox-isolation", /isolation acceptance|sensitiveReadDenied|outsideRead|isolation (?:check|probe|receipt) (?:failed|rejected)|\bsandbox(?:ed)? (?:refused|denied|failed|error)|CreateProcess(?:W)? (?:failed|error)|0xC0000142|STATUS_DLL_INIT_FAILED|containment (?:failed|refused)|Access is denied|\bEPERM\b|\bEACCES\b/i],
-  ["model-quality", /verification failed|tests? (?:failed|fail|broke|broken|regress)|\bfailed (?:project )?tests?\b|\d+ (?:of \d+ )?(?:project )?tests? failed|assertion(?:Error)? failed|patch (?:did not|does not|failed to|could not) apply|outside the goal's stated limits|line-ending churn|whitespace errors?|git diff --check|post-drift housekeeping evidence is missing|incomplete (?:work|change|implementation)|did not (?:implement|complete|finish)|no (?:project )?changes? (?:were )?(?:made|produced)|compil(?:e|ation) (?:error|failed)|build failed|type ?check failed|lint(?:ing)? failed/i],
+  ["scope-mismatch", /outside the (?:goal's )?stated limits?/i],
+  ["model-quality", /verification failed|tests? (?:failed|fail|broke|broken|regress)|\bfailed (?:project )?tests?\b|\d+ (?:of \d+ )?(?:project )?tests? failed|assertion(?:Error)? failed|patch (?:did not|does not|failed to|could not) apply|line-ending churn|whitespace errors?|git diff --check|post-drift housekeeping evidence is missing|incomplete (?:work|change|implementation)|did not (?:implement|complete|finish)|no (?:project )?changes? (?:were )?(?:made|produced)|compil(?:e|ation) (?:error|failed)|build failed|type ?check failed|lint(?:ing)? failed/i],
   ["task-ambiguity", /\bambiguous\b|\bunclear (?:goal|task|requirement|instruction)|conflicting (?:requirements|instructions|criteria)|needs? (?:the )?owner(?:'s)? (?:answer|decision|choice)|cannot determine (?:what|which)|which (?:one|option|reading) (?:is|was) (?:meant|intended)/i],
 ];
 

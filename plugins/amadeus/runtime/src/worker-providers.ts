@@ -47,6 +47,16 @@ export type WorkerProviderDescriptor = {
   usageLimitPatterns: RegExp[];
   /** Verified end to end on a signed-in machine. Unverified providers run only after an owner opt-in. */
   verifiedLive: boolean;
+  /**
+   * The CLI's own sign-in status command, run on the host before spending: no
+   * model call, no credential file read. "json-loggedIn": JSON with a boolean
+   * loggedIn; "exit-zero": exit code 0 means signed in. Absent: not checked.
+   */
+  signInStatus?: { args: string[]; signedIn: "json-loggedIn" | "exit-zero" };
+  /** A supported command that refreshes an expiring sign-in; absent: re-running the status call lets the CLI refresh its own. */
+  signInRefreshArgs?: string[];
+  /** What the owner runs to sign the provider in again. */
+  loginCommand: string;
 };
 
 export const WORKER_PROVIDERS: readonly WorkerProviderDescriptor[] = [
@@ -54,12 +64,14 @@ export const WORKER_PROVIDERS: readonly WorkerProviderDescriptor[] = [
     id: "codex-chatgpt-signin", label: "Codex", driver: "codex",
     signInFolder: ".codex", signInFile: null, credentialFiles: [], apiKeyVariables: ["OPENAI_API_KEY", "CODEX_API_KEY"],
     defaultTierModels: {}, liveCatalog: true, usageLimitPatterns: [], verifiedLive: true,
+    signInStatus: { args: ["login", "status"], signedIn: "exit-zero" }, loginCommand: "codex login",
   },
   {
     id: "claude-subscription-signin", label: "Claude", driver: "claude-style", cli: "claude",
     signInFolder: ".claude", signInFile: null, credentialFiles: [".credentials.json"], apiKeyVariables: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
     defaultTierModels: { efficient: "sonnet", workhorse: "opus", frontier: "opus" },
     liveCatalog: false, usageLimitPatterns: [], verifiedLive: true,
+    signInStatus: { args: ["auth", "status", "--json"], signedIn: "json-loggedIn" }, loginCommand: "claude auth login",
   },
   {
     // Grok Build (xAI's `grok` CLI): SuperGrok / X Premium+ sign-in via `grok login`,
@@ -69,7 +81,7 @@ export const WORKER_PROVIDERS: readonly WorkerProviderDescriptor[] = [
     signInFolder: ".grok", signInFile: "auth.json", credentialFiles: ["auth.json"], apiKeyVariables: ["XAI_API_KEY"],
     defaultTierModels: {}, liveCatalog: false,
     usageLimitPatterns: [/\bgrok\b[^\n]{0,80}\b(?:usage|rate) limit\b/i, /\bsupergrok\b[^\n]{0,80}\blimit\b/i],
-    verifiedLive: false,
+    verifiedLive: false, loginCommand: "grok login",
   },
 ];
 

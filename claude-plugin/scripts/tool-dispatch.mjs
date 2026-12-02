@@ -16,9 +16,10 @@ import {
   executeSupervisor,
   lastRun,
   launchBackground,
-  pendingRuns,
+  queuedGoalState,
+  startUnblockedPending,
 } from "./background-run.mjs";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolveStateRoot } from "./amadeus-runtime.mjs";
 import {
   approveProvider,
@@ -59,13 +60,17 @@ import {
 } from "./server-common.mjs";
 import { attemptDeterministicRecoveryForGoal, routedModelForJob, verifyJobReceipt } from "./receipt-recovery.mjs";
 import {
-  describeProgressEvent,
+  FULL_DETAIL_HINT,
+  firstLineWithPointer,
   goalSummary,
   isMeaningfulProgressEvent,
   liveProgressSummary,
+  oneLineWorkSummary,
   ownerWorkView,
   progressCursor,
+  progressEventDelta,
   progressView,
+  trimErrorText,
   withBackgroundHostState,
 } from "./work-views.mjs";
 import { completionAudit } from "./completion-report.mjs";
@@ -130,26 +135,82 @@ function compactWorkUpdate(snapshot, cursor, events, message) {
     currentAction: snapshot.currentAction ?? null, lastProgressAt: snapshot.lastProgressAt ?? null,
     livenessAt: snapshot.livenessAt ?? null, possiblyStalled: snapshot.possiblyStalled === true, warning: snapshot.warning ?? null,
     changed: events.length > 0, progressCursor: cursor,
-    progressEvents: events.map((event) => ({ sequence: Number(event.sequence), kind: String(event.kind),
-      at: String(event.created_at ?? ""), summary: describeProgressEvent(event) })),
+    progressEvents: progressEventDelta(events),
+    summary: snapshot.summary ?? oneLineWorkSummary(snapshot),
     nextAction: "wait_for_work_update", keepOriginatingTurnOpen: true, doNotFinalize: true,
     message: events.length ? `${message} Only worker checkpoints changed, so this is a compact update; work_status has the full record.` : message,
   };
 }
 
+const SERVER_SCRIPT = fileURLToPath(new URL("./server.mjs", import.meta.url));
+
+/**
+ * Whether the project declares test commands for verification, and if not, the policy Amadeus
+ * would suggest for the test setup it finds (exact JSON; nothing is written). The verifier
+ * dry-runs the suggestion on an unchanged copy and reports the result in its receipt.
+ */
+export async function verificationPolicyView(projectRoot, coordinatorRoot = productionPaths?.coordinatorRoot) {
+  if (!projectRoot || !coordinatorRoot) return null;
+  try {
+    const checks = await import(pathToFileURL(join(coordinatorRoot, "src", "verification-checks.mjs")).href);
+    if (typeof checks.suggestVerifyPolicy !== "function") return null;
+    if (checks.verifyPolicyDeclared(projectRoot)) return { declared: true, suggestion: null };
+    const suggestion = checks.suggestVerifyPolicy(projectRoot);
+    return { declared: false, suggestion,
+      message: suggestion
+        ? "No test policy is declared, so patches get integrity checks only. The suggested policy is dry-run on an unchanged copy of the project during verification; declaring it is the owner's choice."
+        : "No test policy is declared and no runnable test setup was found, so patches get integrity checks only." };
+  } catch { return null; }
+}
+
+/**
+ * The write limits a goal will be held to, said back before any work runs: the
+ * explicit writableWorkspacePaths when given, otherwise the paths read from the
+ * goal's boundaries, so a misreading can be caught before it costs a run.
+ */
+export async function goalPathLimitsView(paths, goalId, writableWorkspacePaths, coordinatorRoot = paths?.coordinatorRoot ?? productionPaths?.coordinatorRoot) {
+  if (!coordinatorRoot) return null;
+  try {
+    const limits = await import(pathToFileURL(join(coordinatorRoot, "src", "goal-path-limits.ts")).href);
+    const goal = withCoordinator(paths.database, (c) => c.getGoal(goalId));
+    const projectRoot = goal.project_root ? String(goal.project_root) : null;
+    return limits.pathLimitsView({ constraintsText: goal.constraints_text, writableWorkspacePaths,
+      exists: projectRoot ? (relativePath) => existsSync(join(projectRoot, ...relativePath.split("/"))) : undefined });
+  } catch { return null; }
+}
+
+/** Starts queued goals that no live run is ahead of any more; a status read must never fail because of it. */
+async function startUnblockedQueue(paths) {
+  try { await startUnblockedPending(paths.database, SERVER_SCRIPT); } catch { /* the next status read retries */ }
+}
+
+/** Owner view of a goal waiting in the queue, saying plainly whether it will start by itself. */
+function queuedView(result, queued) {
+  if (queued.startsAutomatically) {
+    return { ...result, state: "queued", startsAutomatically: true, waitingForGoalId: queued.ahead?.goalId ?? null,
+      message: "Authorized work is queued and will start automatically when the current worker finishes." };
+  }
+  return { ...result, state: "queued", startsAutomatically: false, waitingForGoalId: queued.ahead?.goalId ?? null,
+    message: `Queued work cannot start by itself: the run ahead of it in this project (goal ${queued.ahead?.goalId ?? "unknown"}) stopped unexpectedly and must be checked first. Check that goal with work_status; once it is resolved, call start_work for this goal.` };
+}
+
 export async function waitForWorkUpdate(goalId, afterCursor, timeoutSeconds, paths, options = {}) {
+  // Full history, raw event rows and untrimmed error text only when asked for.
+  const technical = options.includeTechnical === true || options.full === true;
+  const eventList = (events) => technical ? events : progressEventDelta(events);
   const started = Date.now();
   const deadline = started + timeoutSeconds * 1000;
   let snapshot;
   let cursor = afterCursor;
   let gathered = [];
+  await startUnblockedQueue(paths);
   do {
     // An unattended goal paused by a provider usage limit restarts itself once the window resets.
     if (withCoordinator(paths.database, (coordinator) => coordinator.resumeAfterUsageLimit(goalId))) {
       await callTool("start_work", { goalId }, paths);
     }
     const result = withCoordinator(paths.database, (coordinator) => {
-      const next = progressView(coordinator, goalId, paths);
+      const next = progressView(coordinator, goalId, paths, technical);
       const events = coordinator.goalEvents(goalId);
       const latest = events.length ? Number(events.at(-1).sequence) : 0;
       return {
@@ -165,7 +226,7 @@ export async function waitForWorkUpdate(goalId, afterCursor, timeoutSeconds, pat
     const terminal = snapshot.done || originHostHandoff || ["stopped_by_problem", "checking_what_happened", "needs_your_decision", "paused"].includes(snapshot.state);
     const progressOnly = result.events.length > 0 && result.events.every((event) => PROGRESS_ONLY_KINDS.has(String(event.kind)));
     gathered = progressOnly ? result.events : [];
-    if (progressOnly && !terminal && !options.full) {
+    if (progressOnly && !terminal && !technical) {
       // Gather a few checkpoints into one update instead of returning on every worker command.
       if (Date.now() - started < PROGRESS_BATCH_MS && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, Math.min(750, deadline - Date.now())));
@@ -175,7 +236,7 @@ export async function waitForWorkUpdate(goalId, afterCursor, timeoutSeconds, pat
     }
     if (result.events.length > 0 || terminal) {
       const audit = terminal ? await completionAudit(goalId, paths) : undefined;
-      return { ...snapshot, changed: result.events.length > 0, progressCursor: cursor, progressEvents: result.events,
+      return { ...snapshot, changed: result.events.length > 0, progressCursor: cursor, progressEvents: eventList(result.events),
         liveProgress: liveProgressSummary(snapshot),
         ...(audit ? { completionAudit: audit } : {}),
         ...(originHostHandoff ? { nextAction: "execute_origin_host_handoff_and_continue", keepOriginatingTurnOpen: true, doNotFinalize: true } : {}) };
@@ -186,13 +247,13 @@ export async function waitForWorkUpdate(goalId, afterCursor, timeoutSeconds, pat
   const originHostHandoff = snapshot?.state === "waiting_on_origin_host";
   const stillActive = snapshot?.state === "working" || snapshot?.state === "continuing" || snapshot?.state === "running"
     || snapshot?.state === "waiting_for_usage_reset";
-  if (stillActive && !originHostHandoff && !options.full) {
+  if (stillActive && !originHostHandoff && !technical) {
     if (gathered.length) return compactWorkUpdate(snapshot, cursor, gathered, "The worker made progress.");
     return compactWorkUpdate(snapshot, cursor, [], snapshot?.possiblyStalled
       ? `${snapshot.message} Last concrete checkpoint: ${snapshot.currentAction}.`
       : `No new work checkpoint arrived in this wait. Current action: ${snapshot?.currentAction ?? "continuing the bounded step"}.`);
   }
-  return { ...snapshot, changed: gathered.length > 0, progressCursor: cursor, progressEvents: gathered,
+  return { ...snapshot, changed: gathered.length > 0, progressCursor: cursor, progressEvents: eventList(gathered),
     liveProgress: liveProgressSummary(snapshot),
     keepOriginatingTurnOpen: stillActive || originHostHandoff,
     nextAction: originHostHandoff ? "execute_origin_host_handoff_and_continue" : stillActive ? "wait_for_work_update" : undefined,
@@ -236,18 +297,36 @@ export async function callTool(name, rawArguments, paths = productionPaths, back
     paths ??= productionPaths;
   }
   if (name === "work_status") {
+    await startUnblockedQueue(paths);
     const result = withCoordinator(paths.database, (c) => {
     const includeTechnical = args.includeTechnical === true;
+    const afterCursor = args.afterCursor === undefined ? null : Number(args.afterCursor);
+    if (afterCursor !== null && (!Number.isInteger(afterCursor) || afterCursor < 0)) throw new Error("afterCursor must be a non-negative integer");
     function view(goalId) {
       const result = { ...progressView(c, goalId, paths, includeTechnical), progressCursor: progressCursor(c, goalId) };
       result.liveProgress = liveProgressSummary(result);
+      if (afterCursor !== null) {
+        // Only what happened since the caller last looked, not the whole history.
+        const events = c.goalEvents(goalId).filter((event) => Number(event.sequence) > afterCursor && isMeaningfulProgressEvent(event));
+        result.progressEvents = includeTechnical ? events : progressEventDelta(events);
+      }
       const active = activeRunForGoal(paths.database, goalId);
       const latest = lastRun(paths.database, goalId);
-      if (pendingRuns(paths.database).some((item) => item.args.goalId === goalId)) return { ...result, state: "queued", message: "Authorized work is queued and will start automatically when the current worker finishes." };
+      const queued = queuedGoalState(paths.database, goalId);
+      if (queued) return queuedView(result, queued);
       const backgroundAware = withBackgroundHostState(result, active);
       if (backgroundAware !== result) return backgroundAware;
-      if (!result.done && (latest?.state === "failed" || latest?.state === "refused")) {
-        return { ...result, state: "stopped_by_problem", message: latest.result?.error ?? latest.result?.blockers?.join("; ") ?? "The background run could not finish. Saved work is preserved." };
+      if (!result.done && latest?.state === "refused") {
+        return { ...result, state: "stopped_by_problem", blockers: latest.result?.blockers ?? [],
+          message: `Work did not start: ${latest.result?.blockers?.join("; ") ?? "the coordinator refused the run"}. Correct that, then call start_work for this goal.` };
+      }
+      if (!result.done && latest?.state === "failed") {
+        const problem = latest.result?.error ?? latest.result?.blockers?.join("; ") ?? "The background run could not finish. Saved work is preserved.";
+        const stopped = { ...result, state: "stopped_by_problem",
+          message: includeTechnical ? problem : firstLineWithPointer(String(problem), `the last background run record for this goal; ${FULL_DETAIL_HINT}`) };
+        if (includeTechnical) stopped.backgroundRunResult = latest.result ?? null;
+        stopped.summary = oneLineWorkSummary(stopped);
+        return stopped;
       }
       if (active?.goalId === goalId && result.state === "ready_to_start") return { ...result, state: "continuing", message: "The authorized background run is starting." };
       return result;
@@ -275,7 +354,8 @@ export async function callTool(name, rawArguments, paths = productionPaths, back
     if (!Number.isInteger(afterCursor) || afterCursor < 0) throw new Error("afterCursor must be a non-negative integer");
     const timeoutSeconds = args.timeoutSeconds === undefined ? 45 : Number(args.timeoutSeconds);
     if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1) throw new Error("timeoutSeconds must be a positive integer");
-    return waitForWorkUpdate(goalId, afterCursor, Math.min(timeoutSeconds, 45), paths, { full: args.detail === "full" });
+    return waitForWorkUpdate(goalId, afterCursor, Math.min(timeoutSeconds, 45), paths,
+      { full: args.detail === "full", includeTechnical: args.includeTechnical === true });
   }
   if (name === "delegate_work") {
     validateRoutePin(args);
@@ -288,10 +368,25 @@ export async function callTool(name, rawArguments, paths = productionPaths, back
       projectRoot: args.projectRoot, provider: args.provider, model: args.model, reasoningEffort: args.reasoningEffort,
       pinRoute: args.pinRoute === true,
     }, paths);
-    return withCoordinator(paths.database, (c) => ownerWorkView(c, String(created.goal.id)));
+    return { ...withCoordinator(paths.database, (c) => ownerWorkView(c, String(created.goal.id))),
+      pathLimits: await goalPathLimitsView(paths, String(created.goal.id), null) };
+  }
+  if (name === "apply_held_patch") {
+    // One action after a scope hold: apply the already-verified patch, optionally widening the limits to its paths.
+    const goalId = uuid(args.goalId);
+    withCoordinator(paths.database, (c) => c.approveHeldPatch(goalId, { widenLimits: args.widenLimits === true }));
+    const approved = { approved: true, widenedLimits: args.widenLimits === true,
+      pathLimits: await goalPathLimitsView(paths, goalId, null) };
+    try {
+      return { ...(await callTool("start_work", { goalId }, paths, backgroundOwner)), ...approved };
+    } catch (error) {
+      return { ...withCoordinator(paths.database, (c) => ownerWorkView(c, goalId)), ...approved, started: false,
+        message: `The held patch is approved and queued to apply without a model run, but it could not start now (${String(error instanceof Error ? error.message : error).split(/\r?\n/)[0]}). Call start_work for this goal.` };
+    }
   }
   if (name === "start_work") {
-    const beforeStart = withCoordinator(paths.database, (c) => ownerWorkView(c, uuid(args.goalId)));
+    const includeTechnical = args.includeTechnical === true;
+    const beforeStart = withCoordinator(paths.database, (c) => ownerWorkView(c, uuid(args.goalId), includeTechnical));
     if (beforeStart.state === "waiting_on_origin_host") return {
       ...beforeStart,
       started: false,
@@ -308,16 +403,24 @@ export async function callTool(name, rawArguments, paths = productionPaths, back
         c.pauseGoal(String(goal.id));
       }
     });
+    const pathLimits = await goalPathLimitsView(paths, uuid(args.goalId), args.writableWorkspacePaths ?? null);
     const result = await callTool("run_goal", { goalId: args.goalId, writableWorkspacePaths: args.writableWorkspacePaths }, paths);
     if (result.ready === false) {
-      return { ...withCoordinator(paths.database, (c) => ownerWorkView(c, uuid(args.goalId))),
-        state: "stopped_by_problem", started: false,
+      return { ...withCoordinator(paths.database, (c) => ownerWorkView(c, uuid(args.goalId), includeTechnical)),
+        state: "stopped_by_problem", started: false, pathLimits,
         message: "Work did not start. The coordinator found a setup problem that must be corrected.",
-        blockers: result.blockers };
+        blockers: includeTechnical ? result.blockers
+          : (result.blockers ?? []).map((blocker) => trimErrorText(String(blocker), `preflight_goal; ${FULL_DETAIL_HINT}`)) };
     }
-    return { ...withCoordinator(paths.database, (c) => ({ ...ownerWorkView(c, uuid(args.goalId)), progressCursor: progressCursor(c, uuid(args.goalId)) })),
-      started: !result.queued, queued: result.queued === true, state: result.queued ? "queued" : "continuing", nextAction: "wait_for_work_update", keepOriginatingTurnOpen: true, message: result.queued ? "Authorized work is queued and will start automatically after the current worker. Keep this chat turn open and immediately wait for the next progress event." : "Authorized work has been launched independently of this chat. Keep this chat turn open and immediately wait for the next progress event.",
-      background: result.background };
+    const waitingFor = result.queued ? result.background?.waitingForGoalId ?? null : null;
+    const launched = { ...withCoordinator(paths.database, (c) => ({ ...ownerWorkView(c, uuid(args.goalId), includeTechnical), progressCursor: progressCursor(c, uuid(args.goalId)) })),
+      started: !result.queued, queued: result.queued === true, state: result.queued ? "queued" : "continuing", nextAction: "wait_for_work_update", keepOriginatingTurnOpen: true,
+      ...(result.queued ? { startsAutomatically: true, waitingForGoalId: waitingFor } : {}),
+      message: result.queued
+        ? `Authorized work is queued and will start automatically after the current worker${waitingFor ? ` (goal ${waitingFor})` : ""} finishes; no further start_work is needed. Keep this chat turn open and immediately wait for the next progress event.`
+        : "Authorized work has been launched independently of this chat. Keep this chat turn open and immediately wait for the next progress event.",
+      background: result.background, pathLimits };
+    return { ...launched, summary: oneLineWorkSummary(launched) };
   }
   if (name === "status") return withCoordinator(paths.database, (c) => c.status());
   if (name === "amadeus_lifecycle_status") {
@@ -442,7 +545,23 @@ export async function callTool(name, rawArguments, paths = productionPaths, back
     return withCoordinator(paths.database, (c) => c.getGoal(uuid(args.goalId)).status === "paused" ? c.getGoal(uuid(args.goalId)) : c.pauseGoal(uuid(args.goalId)));
   }
   if (name === "resume_goal") return withCoordinator(paths.database, (c) => c.resumeGoal(uuid(args.goalId)));
-  if (name === "retry_failed_goal") return withCoordinator(paths.database, (c) => c.retryFailedGoal(uuid(args.goalId), text(args.reason, "reason")));
+  if (name === "retry_failed_goal") return withCoordinator(paths.database, (c) => {
+    const goalId = uuid(args.goalId);
+    const afterCursor = args.afterCursor === undefined ? null : Number(args.afterCursor);
+    if (afterCursor !== null && (!Number.isInteger(afterCursor) || afterCursor < 0)) throw new Error("afterCursor must be a non-negative integer");
+    const goal = c.retryFailedGoal(goalId, text(args.reason, "reason"));
+    if (args.includeTechnical === true) return { ...goal, progressCursor: progressCursor(c, goalId) };
+    // The goal row is kept field for field; only error or stack text is cut to its first line.
+    const compact = Object.fromEntries(Object.entries(goal).map(([key, value]) => [key, trimErrorText(value, `goal ${key}; ${FULL_DETAIL_HINT}`)]));
+    const view = progressView(c, goalId, paths);
+    return {
+      ...compact,
+      summary: view.summary,
+      progressCursor: progressCursor(c, goalId),
+      ...(afterCursor !== null ? { progressEvents: progressEventDelta(c.goalEvents(goalId)
+        .filter((event) => Number(event.sequence) > afterCursor && isMeaningfulProgressEvent(event))) } : {}),
+    };
+  });
   if (name === "answer_goal") return withCoordinator(paths.database, (c) => c.answerGoal(uuid(args.goalId), text(args.answer, "answer")));
   if (name === "stop_goal") { cancelPending(paths.database, uuid(args.goalId)); return withCoordinator(paths.database, (c) => c.stopGoal(uuid(args.goalId), text(args.reason, "reason"))); }
   if (name === "verify_job_receipt") return verifyJobReceipt(uuid(args.jobId, "jobId"), paths, true);
@@ -521,7 +640,12 @@ export async function callTool(name, rawArguments, paths = productionPaths, back
     // A preserved dead-run receipt is evidence, not a live worker. It must not
     // prevent source refresh or make a new bounded run look concurrent.
     const active = observedActive?.alive === false ? null : observedActive;
-    if (name === "run_goal" && development && !active && snapshot.currentJob?.status === "queued") {
+    // Refresh the package from the current project when no other run is working on it. A run
+    // started from the queue already holds its own run lock here (active is that run); without
+    // this, a goal queued behind another goal in the same project finds the project changed by
+    // that goal's applied patch and is refused instead of starting.
+    const ownRun = Boolean(backgroundOwner) && active?.runId === backgroundOwner;
+    if (name === "run_goal" && development && (!active || ownRun) && snapshot.currentJob?.status === "queued") {
       refreshRepeatGoalPackage({ packagePath: descriptorPath, goalId, writableWorkspacePaths: ["."] });
     }
     const canQueue = active && active.alive !== false && active.goalId && active.goalId !== goalId && !backgroundOwner;
@@ -610,7 +734,29 @@ export async function callTool(name, rawArguments, paths = productionPaths, back
         maximumChangedLines: packageStage.stage.maximumChangedLines,
       } : null,
     };
-    if (name === "preflight_goal" || blockers.length) return preflight;
+    if (name === "preflight_goal") {
+      // Each route before spending: stale runtime paths in saved configs, and each provider's own sign-in status.
+      try {
+        const { routePreflight } = await import(pathToFileURL(join(paths.coordinatorRoot ?? productionPaths.coordinatorRoot, "src", "route-preflight.ts")).href);
+        const recentAuthFailures = withCoordinator(paths.database, (c) => {
+          const job = c.getGoalIterationJob?.(goalId, Number(snapshot.goal.current_iteration) - 1);
+          if (!job) return [];
+          const note = (kind) => { const event = c.events(String(job.id)).filter((item) => item.kind === kind).at(-1);
+            try { return event ? JSON.parse(JSON.parse(String(event.detail)).detail) : null; } catch { return null; } };
+          return note("failure_classified")?.failureClass === "auth-sign-in" && note("route_selected")?.provider ? [note("route_selected").provider] : [];
+        });
+        preflight.routes = routePreflight({ configs: [
+          { name: "worker config", path: paths.workerConfig },
+          { name: "Cursor worker config", path: paths.cursorWorkerConfig },
+          { name: "Claude worker config", path: paths.claudeWorkerConfig },
+        ].filter((entry) => entry.path), recentAuthFailures });
+      } catch (error) {
+        preflight.routes = { unavailable: error instanceof Error ? error.message.split(/\r?\n/)[0] : String(error) };
+      }
+      preflight.verificationPolicy = await verificationPolicyView(snapshot.goal.project_root);
+      return preflight;
+    }
+    if (blockers.length) return preflight;
     if (!backgroundOwner) return launchBackground(fileURLToPath(new URL("./server.mjs", import.meta.url)), { ...args, projectRoot: snapshot.goal.project_root }, paths);
     const allowedPaths = args.writableWorkspacePaths === undefined && development ? ["."] : requestedWritablePaths ?? [];
     const temporaryRoot = mkdtempSync(join(tmpdir(), "amadeus-run-"));

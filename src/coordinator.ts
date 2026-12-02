@@ -8,6 +8,7 @@ import { estimateCreditMicros, lunaRateCard, validateUsage, type CodexUsage } fr
 import { formatGoalIterationObjective, withRecordedOwnerAuthorization, type GoalDecision } from "./goal-protocol.ts";
 import { hasExplicitAttemptRestriction } from "./technical-recovery.ts";
 import { completionCheckObjective, gapAccountedFor } from "./completion-gap.ts";
+import { statedPathLimits } from "./goal-path-limits.ts";
 import { classifyFailure, failureHeadline, isModelOrTaskFailure, type ClassifiedFailure } from "./failure-classes.ts";
 import {
   resolveMilestoneGitAuthorization,
@@ -718,6 +719,78 @@ ${failureHeadline(job.outcome)}`;
       this.goalEvent(id, "technical_recovery_queued", { previousJobId: previous.id, jobId: next!.id, sourceFingerprint, diagnosis: recovery.diagnosis });
       this.db.exec("COMMIT"); return true;
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+  }
+
+  /** The goal's write limits: those stated in its boundaries plus any the owner widened after a scope hold. */
+  goalPathLimits(goalId: string): string[] | null {
+    const stated = statedPathLimits(String(this.getGoal(goalId).constraints_text ?? "")) ?? [];
+    const widened = this.goalEvents(goalId).filter((event) => event.kind === "path_limits_widened")
+      .flatMap((event) => { try { return JSON.parse(String(event.detail)).paths as string[]; } catch { return []; } });
+    const all = [...new Set([...stated, ...widened])].sort();
+    return all.length ? all : null;
+  }
+
+  /**
+   * Verified work changed files outside the stated limits. That is a scope
+   * mismatch, not a model failure: the patch is kept, no model runs again, and
+   * the owner gets one line and one action (apply as is, or widen and apply).
+   */
+  holdScopeMismatch(jobId: string, input: { outcome: string; resultArtifactPath?: string; decision: GoalDecision;
+    patch: Record<string, unknown>; limits: string[]; outsideLimits: string[]; question: string; nearMisses: unknown[] }): Record<string, unknown> {
+    const detail = `Verified patch held for approval: ${input.outsideLimits.length} changed file${input.outsideLimits.length === 1 ? " is" : "s are"} outside the goal's stated limits.`;
+    this.recordAuditNote(jobId, "scope_mismatch_held", JSON.stringify({ schemaVersion: 1, outcome: input.outcome,
+      decision: input.decision, patch: input.patch, limits: input.limits, outsideLimits: input.outsideLimits,
+      nearMisses: input.nearMisses, verified: true, authoritativeWorkspaceModified: false }));
+    this.event(jobId, "failure_classified", { detail: JSON.stringify({ schemaVersion: 1, failureClass: "scope-mismatch",
+      label: "changed files outside the stated limits", route: "ask-owner", matched: "outside the stated limits", headline: detail }) });
+    return this.finishGoalIteration(jobId, detail, input.resultArtifactPath, {
+      status: "needs_approval", summary: detail, evidence: input.outsideLimits.map((path) => `Outside the limits: ${path}`),
+      nextObjective: null, question: input.question,
+    });
+  }
+
+  /** The newest scope hold for this goal that has not been approved yet. */
+  private pendingScopeHold(goalId: string): { jobId: string; held: Record<string, any> } | null {
+    const events = this.goalEvents(goalId);
+    const approved = new Set(events.filter((event) => event.kind === "held_patch_approved")
+      .map((event) => { try { return String(JSON.parse(String(event.detail)).heldJobId); } catch { return ""; } }));
+    const latest = events.filter((event) => event.kind === "iteration_completed").at(-1);
+    if (!latest) return null;
+    const jobId = String(JSON.parse(String(latest.detail)).jobId);
+    if (approved.has(jobId)) return null;
+    const note = this.events(jobId).filter((event) => event.kind === "scope_mismatch_held").at(-1);
+    if (!note) return null;
+    return { jobId, held: JSON.parse(JSON.parse(String(note.detail)).detail) };
+  }
+
+  /** Apply the held, already-verified patch, optionally widening the limits to its paths. No model runs. */
+  approveHeldPatch(goalId: string, options: { widenLimits?: boolean } = {}): Record<string, unknown> {
+    const goal = this.getGoal(goalId);
+    const pending = goal.status === "waiting_approval" ? this.pendingScopeHold(goalId) : null;
+    if (!pending) throw new Error("No held patch is waiting for approval on this goal");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (options.widenLimits) this.goalEvent(goalId, "path_limits_widened", { heldJobId: pending.jobId, paths: pending.held.outsideLimits });
+      this.db.prepare("UPDATE goals SET status='active', question=NULL, goal_revision=goal_revision+1, updated_at=? WHERE id=?").run(this.now(), goalId);
+      const job = this.enqueueGoalIterationLocked(goalId, `Apply the held, already-verified patch from job ${pending.jobId} without a model run.`);
+      this.goalEvent(goalId, "held_patch_approved", { heldJobId: pending.jobId, applyJobId: job ? String(job.id) : null,
+        widenedLimits: options.widenLimits === true, patch: pending.held.patch });
+      this.db.exec("COMMIT");
+      return this.getGoal(goalId);
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+  }
+
+  /** For a job queued by approveHeldPatch: the held patch and decision it applies. */
+  approvedHeldPatch(jobId: string): { heldJobId: string; outcome: string; decision: GoalDecision; patch: Record<string, any> } | null {
+    const job = this.getJob(jobId);
+    if (!job.goal_id) return null;
+    const approval = this.goalEvents(String(job.goal_id)).filter((event) => event.kind === "held_patch_approved")
+      .map((event) => JSON.parse(String(event.detail))).find((detail) => detail.applyJobId === jobId);
+    if (!approval) return null;
+    const note = this.events(String(approval.heldJobId)).filter((event) => event.kind === "scope_mismatch_held").at(-1);
+    if (!note) return null;
+    const held = JSON.parse(JSON.parse(String(note.detail)).detail);
+    return { heldJobId: String(approval.heldJobId), outcome: String(held.outcome), decision: held.decision, patch: held.patch };
   }
 
   answerGoal(id: string, answer: string): Record<string, unknown> {

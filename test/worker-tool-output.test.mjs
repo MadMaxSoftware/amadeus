@@ -94,7 +94,7 @@ test('a goal\'s stated path limits are read from its constraints in plain words'
   assert.deepEqual(pathsOutsideLimits(['anything.txt'], null), []);
 });
 
-test('a patch with files outside the goal\'s limits is flagged and held before verification or apply', async (t) => {
+test('a patch with files outside the goal\'s limits is verified, then held for approval without apply or another iteration', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'amadeus-goal-limits-'));
   const coordinator = new Coordinator(join(root, 'coordinator.sqlite'));
   t.after(() => { coordinator.close(); rmSync(root, { recursive: true, force: true }); });
@@ -112,11 +112,14 @@ test('a patch with files outside the goal\'s limits is flagged and held before v
   const job = await new Orchestrator(coordinator, worker,
     { async createVerifiedCheckpoint() { calls.checkpoint += 1; return 'checkpoint'; } },
     { async apply() { calls.apply += 1; } }, { verifier }).runOnce(goalId);
-  assert.deepEqual(calls, { checkpoint: 0, apply: 0, verify: 0 });
-  assert.match(String(job.outcome), /outside the goal's stated limits \(docs\/rebuild\): docs\/project-state\/order-check\/report\.md/);
+  // Verified first, then held: no checkpoint, no apply.
+  assert.deepEqual(calls, { checkpoint: 0, apply: 0, verify: 1 });
+  assert.match(String(job.outcome), /1 changed file is outside the goal's stated limits/);
+  assert.match(String(coordinator.getGoal(goalId).question), /docs\/project-state\/order-check\/report\.md is outside the stated limit docs\/rebuild/);
   assert.equal(coordinator.patchReceipts(String(job.id)).records.length, 0);
-  // The recovery starts from the held change, so only the stray file needs undoing.
-  assert.deepEqual(coordinator.recoverySeedPatch(goalId, 2), { path: patch.path, sha256: patch.sha256.toUpperCase() });
+  // No recovery iteration: the owner approves the kept patch (apply_held_patch) instead of a new model run.
+  assert.equal(coordinator.getGoal(goalId).status, 'waiting_approval');
+  assert.equal(coordinator.getGoal(goalId).current_job_id, null);
 });
 
 // The verify step after a Cursor or Claude job re-runs the Codex isolation

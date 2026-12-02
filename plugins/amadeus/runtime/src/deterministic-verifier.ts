@@ -1,6 +1,8 @@
-import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { appendFileSync, copyFileSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { buildCodexInvocation, buildCodexSandboxCommand, runWorkerCommand } from "./codex-adapter.ts";
+import { developmentManifest } from "./development-project.ts";
 import type { VerificationDriver, VerificationReceipt, WorkerContext, WorkerResult } from "./orchestrator.ts";
 import { portableWorkerConfig } from "./portable-runtime.ts";
 import { resolveMaximumIdleSeconds } from "./worker-timeouts.ts";
@@ -10,12 +12,45 @@ import {
   changedLanguages,
   discoverVerificationChecks,
   isDirectWorkspaceIntegrityCheck,
+  POLICY_RUNNER_TOOLS,
   readBuildStep,
   resolveSandboxTestRunner,
+  suggestedPolicyChecks,
+  suggestionSummary,
+  suggestVerifyPolicy,
   verificationToolEnvironment,
   VERIFY_POLICY_PATH,
+  withShortTemp,
 } from "./verification-checks.mjs";
 import { captureWorkerPatch } from "./worker-patch.ts";
+import { WORKER_RUNTIME_DIRECTORY } from "./worker-runtime-layout.ts";
+
+type Check = ReturnType<typeof discoverVerificationChecks>[number];
+type CheckOutcome = VerificationReceipt["checks"][number];
+
+/**
+ * The workspace's git-ignored runtime folder: the one place every worker sandbox (Windows,
+ * macOS, Linux) lets a check write, outside the project and kept out of the patch.
+ */
+function workspaceRuntimeFolder(workspace: string): string {
+  const folder = join(workspace, WORKER_RUNTIME_DIRECTORY);
+  mkdirSync(folder, { recursive: true });
+  const exclude = join(workspace, ".git", "info", "exclude");
+  const rule = `${WORKER_RUNTIME_DIRECTORY}/`;
+  const existing = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
+  if (!existing.split(/\r?\n/).includes(rule)) {
+    mkdirSync(join(workspace, ".git", "info"), { recursive: true });
+    appendFileSync(exclude, `${existing && !existing.endsWith("\n") ? "\n" : ""}${rule}\n`, "utf8");
+  }
+  return folder;
+}
+
+/** A fresh, short temp folder for one check (`<workspace>/.amadeus-runtime/t<n>`). */
+function freshFolder(path: string): string {
+  rmSync(path, { recursive: true, force: true });
+  mkdirSync(path, { recursive: true });
+  return path;
+}
 
 export {
   buildSandboxPipeCheck,
@@ -89,30 +124,44 @@ export class DeterministicVerifier implements VerificationDriver {
     try {
       // The declared build step and opt-in test commands come from the authoritative project, not the patched copy.
       const buildStep = readBuildStep(this.options.projectRoot, workspace);
-      const runCheck = async (check: ReturnType<typeof discoverVerificationChecks>[number]): Promise<boolean> => {
+      let checkNumber = 0;
+      /** Runs one check in `cwd` (the workspace, or an unchanged copy inside it for a dry run). */
+      const executeCheck = async (original: Check, cwd: string): Promise<{ outcome: CheckOutcome; execution: Record<string, unknown> }> => {
         context.signal.throwIfAborted();
         context.heartbeat();
-        // Strip host Cursor NODE_OPTIONS (--require path-verifier under C:\) so
-        // nested Node in the Codex Windows sandbox does not EPERM on lstat('C:\\').
-        const environment: Record<string, string> = { CODEX_HOME: runtimeHome, NODE_OPTIONS: "",
-          ...verificationToolEnvironment(check.tool, runtimeHome) };
-        // Fixed workspace integrity checks (`git diff --check`, workspace-diff-check)
-        // run directly: nesting Codex Windows sandbox fails when the parent worker
-        // already holds a restricted token. Every other repository-defined check
-        // remains inside the normal Codex sandbox and fails closed if it cannot run.
-        const directIntegrity = isDirectWorkspaceIntegrityCheck(check);
-        const timeoutSec = this.options.maximumRuntimeSeconds ?? Math.max(60, Number(config.maximumRuntimeSeconds) || 600);
-        const idleSec = this.options.maximumIdleSeconds ?? Math.max(30, resolveMaximumIdleSeconds(config, 120));
-        const sandboxedArgs = directIntegrity
-          ? check.args
-          : buildCodexSandboxCommand(config, workspace, permissions, check.executable, check.args);
-        const execution = await this.execute(directIntegrity ? check.executable : "codex", sandboxedArgs,
-          workspace, timeoutSec, context.signal, environment, idleSec);
-        const passed = execution.exitCode === 0 && !execution.timedOut && !execution.signal && !execution.error;
-        outcomes.push({ tool: check.tool, kind: check.kind, command: check.command, exitCode: execution.exitCode, passed,
-          ...(passed ? {} : { outputTail: failureOutputTail(execution) }) });
-        raw.push({ ...check, ...execution });
-        return passed;
+        // Policy runners (pytest, go, dotnet) get a short, fresh temp folder per check.
+        const temporary = POLICY_RUNNER_TOOLS.has(original.tool)
+          ? freshFolder(join(workspaceRuntimeFolder(workspace), `t${++checkNumber}`)) : null;
+        const { check, environment: temporaryEnvironment } = temporary ? withShortTemp(original, temporary) : { check: original, environment: {} };
+        try {
+          // Strip host Cursor NODE_OPTIONS (--require path-verifier under C:\) so
+          // nested Node in the Codex Windows sandbox does not EPERM on lstat('C:\\').
+          const environment: Record<string, string> = { CODEX_HOME: runtimeHome, NODE_OPTIONS: "",
+            ...verificationToolEnvironment(check.tool, runtimeHome), ...temporaryEnvironment };
+          // Fixed workspace integrity checks (`git diff --check`, workspace-diff-check)
+          // run directly: nesting Codex Windows sandbox fails when the parent worker
+          // already holds a restricted token. Every other repository-defined check
+          // remains inside the normal Codex sandbox and fails closed if it cannot run.
+          const directIntegrity = isDirectWorkspaceIntegrityCheck(check);
+          const timeoutSec = this.options.maximumRuntimeSeconds ?? Math.max(60, Number(config.maximumRuntimeSeconds) || 600);
+          const idleSec = this.options.maximumIdleSeconds ?? Math.max(30, resolveMaximumIdleSeconds(config, 120));
+          const sandboxedArgs = directIntegrity
+            ? check.args
+            : buildCodexSandboxCommand(config, cwd, permissions, check.executable, check.args);
+          const execution = await this.execute(directIntegrity ? check.executable : "codex", sandboxedArgs,
+            cwd, timeoutSec, context.signal, environment, idleSec);
+          const passed = execution.exitCode === 0 && !execution.timedOut && !execution.signal && !execution.error;
+          return { outcome: { tool: check.tool, kind: check.kind, command: check.command, exitCode: execution.exitCode, passed,
+            ...(passed ? {} : { outputTail: failureOutputTail(execution) }) }, execution: { ...check, ...execution } };
+        } finally {
+          if (temporary) rmSync(temporary, { recursive: true, force: true });
+        }
+      };
+      const runCheck = async (check: Check): Promise<boolean> => {
+        const { outcome, execution } = await executeCheck(check, workspace);
+        outcomes.push(outcome);
+        raw.push(execution);
+        return outcome.passed;
       };
       let buildPassed = true;
       if (buildStep) {
@@ -130,17 +179,59 @@ export class DeterministicVerifier implements VerificationDriver {
       }
       const passed = outcomes.some((check) => check.kind !== "build") && outcomes.every((check) => check.passed);
       const projectTestsRan = outcomes.some((check) => check.kind === "project-tests");
+      // No declared policy: suggest one for the test setup found, dry-run on an unchanged copy.
+      // The suggestion only informs the owner; it never gates this patch and is never written.
+      const suggestion = passed && !projectTestsRan ? suggestVerifyPolicy(this.options.projectRoot) : null;
+      const suggestedPolicy = suggestion ? { ...suggestion, dryRun: await this.dryRunSuggestion(suggestion, workspace, executeCheck) } : null;
       const summary = !passed
         ? `${outcomes.find((check) => !check.passed)?.command ?? "Verification"} failed; the patch was not applied.`
         : projectTestsRan
           ? `${outcomes.length} independent ordinary-software check${outcomes.length === 1 ? "" : "s"} passed, including project tests.`
-          : integrityOnlySummary(patch?.changedPaths);
+          : integrityOnlySummary(patch?.changedPaths) + (suggestedPolicy ? ` ${suggestionSummary(suggestedPolicy, suggestedPolicy.dryRun)}` : "");
       const rebuilt = patch !== result.patch ? patch : undefined;
       writeFileSync(evidencePath, JSON.stringify({ schemaVersion: 1, modelInvoked: false, passed, projectTestsRan, summary, checks: outcomes,
-        rebuiltPatch: rebuilt ? { path: rebuilt.path, sha256: rebuilt.sha256, changedFiles: rebuilt.changedFiles } : null, executions: raw }, null, 2));
-      return { passed, projectTestsRan, summary, evidence: [evidencePath], checks: outcomes, ...(rebuilt ? { patch: rebuilt } : {}) };
+        suggestedPolicy, rebuiltPatch: rebuilt ? { path: rebuilt.path, sha256: rebuilt.sha256, changedFiles: rebuilt.changedFiles } : null,
+        executions: raw }, null, 2));
+      return { passed, projectTestsRan, summary, evidence: [evidencePath], checks: outcomes, ...(rebuilt ? { patch: rebuilt } : {}),
+        ...(suggestedPolicy ? { suggestedPolicy } : {}) };
     } finally {
       rmSync(runtimeHome, { recursive: true, force: true });
     }
   }
+
+  /**
+   * Dry-runs a suggested policy on an unchanged copy of the project: the same manifest copy
+   * a worker workspace starts from (credentials and tool caches excluded), taken from the
+   * authoritative project before this patch is applied, and placed in the workspace's
+   * ignored runtime folder so the same sandbox permission covers it. The result is kept per
+   * project content and suggestion, so an unchanged project is not re-tested every iteration.
+   */
+  private async dryRunSuggestion(suggestion: NonNullable<ReturnType<typeof suggestVerifyPolicy>>, workspace: string,
+    executeCheck: (check: Check, cwd: string) => Promise<{ outcome: CheckOutcome }>): Promise<SuggestedPolicyDryRun> {
+    let copy: string | null = null;
+    try {
+      const manifest = developmentManifest(this.options.projectRoot);
+      const key = createHash("sha256").update(JSON.stringify({ files: manifest.files, suggestion: suggestion.files })).digest("hex").slice(0, 24);
+      const cachePath = join(this.options.artifactRoot, `verify-suggestion-${key}.json`);
+      if (existsSync(cachePath)) return { ...JSON.parse(readFileSync(cachePath, "utf8")), cached: true };
+      copy = freshFolder(join(workspaceRuntimeFolder(workspace), "d"));
+      for (const file of manifest.files) {
+        const destination = join(copy, ...file.path.split("/"));
+        mkdirSync(dirname(destination), { recursive: true });
+        copyFileSync(join(manifest.source.projectRoot, ...file.path.split("/")), destination);
+      }
+      const checks: CheckOutcome[] = [];
+      for (const check of suggestedPolicyChecks(suggestion, copy)) checks.push((await executeCheck(check, copy)).outcome);
+      const dryRun = { passed: checks.length > 0 && checks.every((check) => check.passed), checks };
+      writeFileSync(cachePath, JSON.stringify(dryRun, null, 2));
+      return dryRun;
+    } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") throw error;
+      return { passed: false, checks: [], error: error instanceof Error ? error.message : String(error) };
+    } finally {
+      if (copy) rmSync(copy, { recursive: true, force: true });
+    }
+  }
 }
+
+type SuggestedPolicyDryRun = { passed: boolean; checks: CheckOutcome[]; error?: string; cached?: boolean };

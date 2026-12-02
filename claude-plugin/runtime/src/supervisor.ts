@@ -1,6 +1,6 @@
-import { withLongHaulRecoveryGuidance, withRecordedOwnerAuthorization } from "./goal-protocol.ts";
+import { withLongHaulRecoveryGuidance, withRecordedOwnerAuthorization, withStepDownGuidance } from "./goal-protocol.ts";
 import { execFileSync } from "node:child_process";
-import { readFileSync, mkdtempSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import { readFileSync, mkdtempSync, writeFileSync, rmSync, existsSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -13,7 +13,7 @@ import { GuardedGitPatchApplicator, LocalVerifiedCheckpointDriver } from "./host
 import { Orchestrator } from "./orchestrator.ts";
 import { runGoalStages } from "./goal-runner.ts";
 import { ProjectCheckpointDriver } from "./development-project.ts";
-import { planWorkRoute, deterministicCommand, normalizeRouteModel, providersToAvoidForRetryChain, type AvoidableProvider, type WorkRoute } from "./work-routing.ts";
+import { planWorkRoute, deterministicCommand, normalizeRouteModel, retryRouting, type RoutedAttempt, type WorkRoute } from "./work-routing.ts";
 import { localModelAnswers, qualifiedLocalModel } from "./local-model.ts";
 import { SoftwareWorkerDriver } from "./software-worker-driver.ts";
 import { DeterministicVerifier } from "./deterministic-verifier.ts";
@@ -28,6 +28,8 @@ import { commitVerifiedMilestone } from "./milestone-git.ts";
 import { resolveStandingMilestoneGitAuthorization } from "./milestone-git-authorization.ts";
 import { resolveWorkerWorkspaceRoot } from "./worker-workspace-root.ts";
 import { resolveMaximumIdleSeconds } from "./worker-timeouts.ts";
+import { loadWorkerConfig, type RuntimePathChange } from "./runtime-paths.ts";
+import { checkProviderSignIn } from "./provider-sign-in.ts";
 import { assertLocalProviderDeclared, assertSubscriptionProviderDeclared, privacyFlowsPath } from "./provider-flows.ts";
 
 /** Durable state only — never a parent checkout or nested host layout. */
@@ -63,6 +65,14 @@ function refreshCursorContainmentExecutable(config: Record<string, unknown>): vo
       .split(/\r?\n/).map((line) => line.trim()).find((line) => line && existsSync(line));
     if (candidate) config.containmentExecutable = resolve(candidate);
   } catch { /* Cursor remains unavailable and routing records the fallback. */ }
+}
+
+/** Whether this folder's file system treats names that differ only in letter case as the same file. */
+function fileSystemIgnoresCase(folder: string | null | undefined): boolean {
+  if (!folder) return process.platform === "win32" || process.platform === "darwin";
+  const swapped = folder.replace(/[A-Za-z]/g, (letter) => letter === letter.toLowerCase() ? letter.toUpperCase() : letter.toLowerCase());
+  if (swapped === folder) return process.platform === "win32" || process.platform === "darwin";
+  try { return statSync(swapped).ino === statSync(folder).ino; } catch { return false; }
 }
 
 function assertStageWrites(stage: PreparedGoalStage, workerConfigPath: string): void {
@@ -197,6 +207,9 @@ function main(): Promise<void> {
         maximumChangedFiles: stage?.stage.maximumChangedFiles ?? operations.admissionLimits.maximumChangedFiles,
         maximumChangedLines: stage?.stage.maximumChangedLines ?? operations.admissionLimits.maximumChangedLines,
         patchPolicy: stage?.stage.patchPolicy ?? "apply",
+        // Writable paths given explicitly replace limits read from the goal's prose.
+        explicitWritablePaths: JSON.parse(readFileSync(stageConfig, "utf8")).writableWorkspacePaths ?? [],
+        caseInsensitiveFileSystem: fileSystemIgnoresCase(projectRoot),
         ...(stage?.stage.role === "development" && selectedRoute?.provider !== "software" ? {
           verifier: new DeterministicVerifier({
             // Verification is always executed by the local Codex sandbox as
@@ -309,7 +322,14 @@ function main(): Promise<void> {
       throw new Error("--goal-id and --goal-package are required for run-goal");
     }
     return (async () => {
-      const worker = JSON.parse(readFileSync(selectedWorkerConfig, "utf8"));
+      // Saved configs may name files in an older, since-removed Amadeus install: migrate them on load.
+      const runtimePathChanges: Array<RuntimePathChange & { config: string }> = [];
+      const loadConfig = (path: string) => {
+        const loaded = loadWorkerConfig(path);
+        runtimePathChanges.push(...loaded.changes.map((change) => ({ ...change, config: path })));
+        return loaded.config;
+      };
+      const worker = loadConfig(selectedWorkerConfig);
       let currentWorker = worker;
       const lastJob = await runGoalStages({ coordinator, goalId, packagePath,
         writablePaths: normalizedWritePaths(worker.writableWorkspacePaths),
@@ -318,16 +338,35 @@ function main(): Promise<void> {
           const stageConfig = join(temporaryRoot, "worker.json");
           try {
             let selected = currentWorker;
-            if (worker.developmentMode && stage.stage.role === "development") {
+            // An owner-approved scope hold applies its already-verified patch: no model, no routing.
+            const heldGoal = coordinator.getGoal(goalId);
+            const heldApply = heldGoal.current_job_id ? coordinator.approvedHeldPatch(String(heldGoal.current_job_id)) : null;
+            if (heldApply) {
+              selectedRoute = { provider: "software", model: null, reasoningEffort: "none",
+                reason: "Apply the owner-approved held patch, already verified; no model call.", financialBasis: "no-model",
+                routingPolicy: "balanced-quality", taskClass: "deterministic", capabilityTier: "software",
+                capabilitySignals: ["owner-approved held patch"], localModelCandidate: false };
+              softwareCompletesGoal = false;
+              coordinator.recordAuditNote(String(heldGoal.current_job_id), "route_selected", JSON.stringify({ ...selectedRoute,
+                heldJobId: heldApply.heldJobId, catalogSource: "not needed", allowanceComparison: "unavailable" }));
+            } else if (worker.developmentMode && stage.stage.role === "development") {
               const descriptor = JSON.parse(readFileSync(packagePath, "utf8"));
               const goal = coordinator.getGoal(goalId);
               const job = coordinator.getJob(String(goal.current_job_id));
-              const latest = coordinator.goalEvents(goalId).filter((event) => event.kind === "iteration_completed").at(-1);
-              const suggested = latest ? JSON.parse(String(latest.detail)).decision?.nextRoute : null;
+              const goalEvents = coordinator.goalEvents(goalId);
+              const latest = goalEvents.filter((event) => event.kind === "iteration_completed").at(-1);
+              // An owner answer after the worker's suggestion replaces it: the owner's direction wins.
+              const answeredSince = latest && goalEvents.some((event) => event.kind === "answered" && Number(event.sequence) > Number(latest.sequence));
+              const suggested = latest && !answeredSince ? JSON.parse(String(latest.detail)).decision?.nextRoute : null;
               const objective = String(job.iteration_objective || goal.next_objective || goal.objective);
-              const avoidProviders = new Set<AvoidableProvider>();
-              const retryEvents = coordinator.goalEvents(goalId).filter((event) => event.kind === "retry_authorized");
-              const retryHistory: Array<{ jobStatus: string; retryAuthorized: boolean; provider: unknown; failureDetail: unknown }> = [];
+              // Each earlier attempt, newest first: its route, its decision and why it failed.
+              const retryEvents = goalEvents.filter((event) => event.kind === "retry_authorized");
+              const decisionsByJob = new Map<string, Record<string, unknown>>();
+              for (const event of goalEvents) {
+                if (event.kind !== "iteration_completed") continue;
+                try { const detail = JSON.parse(String(event.detail)); decisionsByJob.set(String(detail.jobId), detail.decision ?? {}); } catch { /* unreadable */ }
+              }
+              const retryHistory: RoutedAttempt[] = [];
               for (let iteration = Number(job.goal_iteration) - 1; iteration > 0; iteration--) {
                 const earlierJob = coordinator.getGoalIterationJob(goalId, iteration);
                 if (!earlierJob) continue;
@@ -335,18 +374,28 @@ function main(): Promise<void> {
                   const detail = JSON.parse(String(event.detail));
                   return String(detail.failedJobId ?? detail.rejectedJobId) === String(earlierJob.id);
                 });
-                const failedRoute = coordinator.events(String(earlierJob.id)).filter((event) => event.kind === "route_selected").at(-1);
+                const earlierEvents = coordinator.events(String(earlierJob.id));
+                const auditDetail = (kind: string) => {
+                  const note = earlierEvents.filter((event) => event.kind === kind).at(-1);
+                  try { return note ? JSON.parse(JSON.parse(String(note.detail)).detail) : null; } catch { return null; }
+                };
+                const earlierRoute = auditDetail("route_selected");
+                const decision = decisionsByJob.get(String(earlierJob.id));
                 retryHistory.push({
                   jobStatus: String(earlierJob.status),
+                  decisionStatus: decision ? String(decision.status ?? "") : null,
                   retryAuthorized: Boolean(matchingRetry),
-                  provider: failedRoute ? JSON.parse(JSON.parse(String(failedRoute.detail)).detail).provider : null,
+                  provider: earlierRoute?.provider ?? null,
+                  capabilityTier: earlierRoute?.capabilityTier ?? null,
                   failureDetail: earlierJob.outcome,
+                  question: decision?.question ? String(decision.question) : null,
+                  failureClass: auditDetail("failure_classified")?.failureClass ?? null,
                 });
               }
-              for (const provider of providersToAvoidForRetryChain(retryHistory)) avoidProviders.add(provider);
-              const cursorConfig = existsSync(cursorWorkerConfig) ? JSON.parse(readFileSync(cursorWorkerConfig, "utf8")) : {};
+              const retry = retryRouting(retryHistory);
+              const cursorConfig = loadConfig(cursorWorkerConfig) as any;
               if (cursorConfig.executable) refreshCursorContainmentExecutable(cursorConfig);
-              const claudeConfig = existsSync(claudeWorkerConfig) ? JSON.parse(readFileSync(claudeWorkerConfig, "utf8")) : {};
+              const claudeConfig = loadConfig(claudeWorkerConfig);
               // Existing non-default package choices are treated as explicit pins.
               const pinned = descriptor.routingMode === "pinned" || (descriptor.routingMode !== "automatic" &&
                 (descriptor.provider === "cursor-browser-login" || descriptor.provider === "claude-subscription-signin"
@@ -418,7 +467,7 @@ function main(): Promise<void> {
               const qualifiedLocal = qualifiedLocalModel(worker.localModel, stateRoot);
               const localModel = qualifiedLocal && await localModelAnswers(qualifiedLocal) ? qualifiedLocal : null;
               const plan = planWorkRoute({
-                objective, pinned, suggested, avoidProviders: [...avoidProviders],
+                objective, pinned, suggested, ...retry.routeInput,
                 localModelPilotGateOpen: localModel !== null, qualifiedLocalModels: localModel ? [localModel] : [],
                 routingPolicy: worker.routingPolicy,
                 // Host desktop automation only for the owner's own goal objective, never a worker-proposed step.
@@ -433,10 +482,42 @@ function main(): Promise<void> {
               softwareCompletesGoal = Boolean(route.command?.startsWith("windows-ui-"))
                 || deterministicCommand(String(goal.objective)) === route.command
                 && /^(?:(?:all\s+)?(?:tests?|build|lint|checks?|type[ -]?checks?)\s+(?:pass(?:es)?|succeeds?)|exit code 0)[.!]?$/i.test(String(goal.success_criteria).trim());
+              // Why this step went up, sideways or back down, recorded with the route.
+              const tierRank = (tier: unknown) => ["software", "local-qualified", "cursor-auto", "efficient", "workhorse", "frontier"].indexOf(String(tier));
+              const previousTier = retryHistory[0]?.capabilityTier ?? null;
+              const escalation = {
+                previousTier,
+                previousFailureClass: retry.latestFailureClass,
+                direction: !previousTier || tierRank(route.capabilityTier) < 0 || tierRank(previousTier) < 0 ? "start"
+                  : tierRank(route.capabilityTier) > tierRank(previousTier) ? "up"
+                  : tierRank(route.capabilityTier) < tierRank(previousTier) ? "down" : "same",
+                why: retry.reason,
+                ownerAnswerReplacedSuggestion: Boolean(answeredSince),
+              };
               coordinator.recordAuditNote(String(job.id), "route_selected", JSON.stringify({ ...route,
-                objective, installedProviders, limitedProviders, catalogFetchedAt: catalog.fetchedAt, catalogSource, allowanceComparison: "unavailable",
+                escalation, objective, installedProviders, limitedProviders, catalogFetchedAt: catalog.fetchedAt, catalogSource, allowanceComparison: "unavailable",
                 cursorAvailability: cursorInstalled ? "available" : cursorDetection?.reason ?? (worker.developmentMode === true ? "Cursor is not configured" : "Cursor runs only as a development worker"),
                 providerAvailability: "local-catalog-and-executable-not-live-auth-check" }));
+              if (runtimePathChanges.length) {
+                coordinator.recordAuditNote(String(job.id), "runtime_paths_migrated", JSON.stringify({ schemaVersion: 1, changes: runtimePathChanges }));
+                runtimePathChanges.length = 0;
+              }
+              // Before spending: is the routed provider still signed in? Its own CLI answers; no credential is read.
+              const routedSubscription = workerProvider(route.provider);
+              if (routedSubscription) {
+                const executable = routedSubscription.id === "codex-chatgpt-signin" ? codexExecutable
+                  : routedSubscription.cli === "grok" ? findGrokExecutable()
+                  : (configuredClaude ? claudeConfig.executable : findClaudeExecutable());
+                const previous = retryHistory[0];
+                const signIn = checkProviderSignIn(routedSubscription, { executable: executable ?? null,
+                  recentAuthFailure: retry.latestFailureClass === "auth-sign-in" && previous?.provider === routedSubscription.id });
+                coordinator.recordAuditNote(String(job.id), "sign_in_preflight", JSON.stringify({ schemaVersion: 1, ...signIn }));
+                if (signIn.state === "signed-out") {
+                  // No model is started: the attempt ends as a sign-in failure with the owner's one question.
+                  coordinator.finish(String(job.id), "failed", `Sign-in preflight: ${signIn.detail} ${signIn.question}`);
+                  return coordinator.getJob(String(job.id));
+                }
+              }
               coordinator.recordAuditNote(String(job.id), "route_plan_created", JSON.stringify({
                 ...plan, objective, catalogFetchedAt: catalog.fetchedAt, catalogSource,
               }));
@@ -455,7 +536,7 @@ function main(): Promise<void> {
                 const useLocal = route.provider === "local-openai-compatible";
                 const basePath = useClaude ? (routedCli === "claude" ? claudeWorkerConfig : null) : useCursor ? cursorWorkerConfig : workerConfig;
                 // A missing Claude-style config is fine: the driver derives a portable one.
-                const base = basePath && existsSync(basePath) ? JSON.parse(readFileSync(basePath, "utf8")) : {};
+                const base = basePath ? loadConfig(basePath) : {};
                 selected = { ...base, ...(useCursor ? {
                   containmentExecutable: cursorConfig.containmentExecutable,
                   assignedProjectRoot: stage.manifestValidation.sourceRoot,
@@ -509,7 +590,7 @@ function main(): Promise<void> {
             const dispatchGoal = coordinator.getGoal(goalId);
             const dispatchJob = coordinator.getJob(String(dispatchGoal.current_job_id));
             const dispatchObjective = stage.stage.objectiveMode === "coordinator"
-              ? withRecordedOwnerAuthorization(withLongHaulRecoveryGuidance(String(dispatchJob.objective), Number(dispatchGoal.continuous_development) === 1), coordinator.goalEvents(goalId))
+              ? withStepDownGuidance(withRecordedOwnerAuthorization(withLongHaulRecoveryGuidance(String(dispatchJob.objective), Number(dispatchGoal.continuous_development) === 1), coordinator.goalEvents(goalId)), selectedRoute ?? { capabilityTier: "explicit", taskClass: "explicit" })
               : stage.objectiveOverride;
             return await orchestrator(stage.manifestPath, dispatchObjective, stage, stageConfig).runOnce(goalId);
           } finally { rmSync(temporaryRoot, { recursive: true, force: true }); }

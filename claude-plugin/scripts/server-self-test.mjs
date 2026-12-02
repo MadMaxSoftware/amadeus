@@ -123,7 +123,8 @@ console.log(JSON.stringify({ fake: true, goalId: value("--goal-id") }));
     coordinator.recordAuditNote(jobId, "route_step_completed", JSON.stringify({ schemaVersion: 1, step: "verify",
       provider: "software", model: null, reasoningEffort: "none", financialBasis: "no-model", passed: true }));
   });
-  const routedView = await callTool("work_status", { goalId }, paths);
+  // Per-step routing history is technical detail: the default view keeps only the totals.
+  const routedView = await callTool("work_status", { goalId, includeTechnical: true }, paths);
   const softwareSteps = routedView.economics.stepProviderBreakdown.find((entry) => entry.provider === "software");
   if (routedView.economics.routedSteps !== 3 || softwareSteps?.completedSteps !== 2
     || softwareSteps?.completedStepPercentage !== 66.7 || routedView.stepRoutingHistory.length !== 3

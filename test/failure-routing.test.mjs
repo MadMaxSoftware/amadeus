@@ -35,7 +35,8 @@ test('every failed attempt gets a class from what actually went wrong', () => {
   assert.equal(classifyFailure({ text: 'cursor isolation acceptance harness is unavailable' }).failureClass, 'environment-config');
   assert.equal(classifyFailure({ text: 'HTTP 503 Service Unavailable from the provider' }).failureClass, 'provider-outage-limit');
   assert.equal(classifyFailure({ text: 'Not logged in. Please run login.' }).failureClass, 'auth-sign-in');
-  assert.equal(classifyFailure({ text: 'Patch held: 1 changed file(s) are outside the goal\'s stated limits' }).failureClass, 'model-quality');
+  // A scope hold is the owner's call, never a reason for a stronger model.
+  assert.equal(classifyFailure({ text: 'Patch held: 1 changed file(s) are outside the goal\'s stated limits' }).failureClass, 'scope-mismatch');
   assert.equal(classifyFailure({ text: 'Two readings of the goal conflict', decisionStatus: 'blocked',
     question: 'Should the report include draft orders?' }).failureClass, 'task-ambiguity');
   assert.equal(classifyFailure({ text: 'attempt 1 failed' }).failureClass, 'unclassified');

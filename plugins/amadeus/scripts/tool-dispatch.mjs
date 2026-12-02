@@ -163,6 +163,22 @@ export async function verificationPolicyView(projectRoot, coordinatorRoot = prod
   } catch { return null; }
 }
 
+/**
+ * The write limits a goal will be held to, said back before any work runs: the
+ * explicit writableWorkspacePaths when given, otherwise the paths read from the
+ * goal's boundaries, so a misreading can be caught before it costs a run.
+ */
+export async function goalPathLimitsView(paths, goalId, writableWorkspacePaths, coordinatorRoot = paths?.coordinatorRoot ?? productionPaths?.coordinatorRoot) {
+  if (!coordinatorRoot) return null;
+  try {
+    const limits = await import(pathToFileURL(join(coordinatorRoot, "src", "goal-path-limits.ts")).href);
+    const goal = withCoordinator(paths.database, (c) => c.getGoal(goalId));
+    const projectRoot = goal.project_root ? String(goal.project_root) : null;
+    return limits.pathLimitsView({ constraintsText: goal.constraints_text, writableWorkspacePaths,
+      exists: projectRoot ? (relativePath) => existsSync(join(projectRoot, ...relativePath.split("/"))) : undefined });
+  } catch { return null; }
+}
+
 /** Starts queued goals that no live run is ahead of any more; a status read must never fail because of it. */
 async function startUnblockedQueue(paths) {
   try { await startUnblockedPending(paths.database, SERVER_SCRIPT); } catch { /* the next status read retries */ }
@@ -352,7 +368,21 @@ export async function callTool(name, rawArguments, paths = productionPaths, back
       projectRoot: args.projectRoot, provider: args.provider, model: args.model, reasoningEffort: args.reasoningEffort,
       pinRoute: args.pinRoute === true,
     }, paths);
-    return withCoordinator(paths.database, (c) => ownerWorkView(c, String(created.goal.id)));
+    return { ...withCoordinator(paths.database, (c) => ownerWorkView(c, String(created.goal.id))),
+      pathLimits: await goalPathLimitsView(paths, String(created.goal.id), null) };
+  }
+  if (name === "apply_held_patch") {
+    // One action after a scope hold: apply the already-verified patch, optionally widening the limits to its paths.
+    const goalId = uuid(args.goalId);
+    withCoordinator(paths.database, (c) => c.approveHeldPatch(goalId, { widenLimits: args.widenLimits === true }));
+    const approved = { approved: true, widenedLimits: args.widenLimits === true,
+      pathLimits: await goalPathLimitsView(paths, goalId, null) };
+    try {
+      return { ...(await callTool("start_work", { goalId }, paths, backgroundOwner)), ...approved };
+    } catch (error) {
+      return { ...withCoordinator(paths.database, (c) => ownerWorkView(c, goalId)), ...approved, started: false,
+        message: `The held patch is approved and queued to apply without a model run, but it could not start now (${String(error instanceof Error ? error.message : error).split(/\r?\n/)[0]}). Call start_work for this goal.` };
+    }
   }
   if (name === "start_work") {
     const includeTechnical = args.includeTechnical === true;
@@ -373,10 +403,11 @@ export async function callTool(name, rawArguments, paths = productionPaths, back
         c.pauseGoal(String(goal.id));
       }
     });
+    const pathLimits = await goalPathLimitsView(paths, uuid(args.goalId), args.writableWorkspacePaths ?? null);
     const result = await callTool("run_goal", { goalId: args.goalId, writableWorkspacePaths: args.writableWorkspacePaths }, paths);
     if (result.ready === false) {
       return { ...withCoordinator(paths.database, (c) => ownerWorkView(c, uuid(args.goalId), includeTechnical)),
-        state: "stopped_by_problem", started: false,
+        state: "stopped_by_problem", started: false, pathLimits,
         message: "Work did not start. The coordinator found a setup problem that must be corrected.",
         blockers: includeTechnical ? result.blockers
           : (result.blockers ?? []).map((blocker) => trimErrorText(String(blocker), `preflight_goal; ${FULL_DETAIL_HINT}`)) };
@@ -388,7 +419,7 @@ export async function callTool(name, rawArguments, paths = productionPaths, back
       message: result.queued
         ? `Authorized work is queued and will start automatically after the current worker${waitingFor ? ` (goal ${waitingFor})` : ""} finishes; no further start_work is needed. Keep this chat turn open and immediately wait for the next progress event.`
         : "Authorized work has been launched independently of this chat. Keep this chat turn open and immediately wait for the next progress event.",
-      background: result.background };
+      background: result.background, pathLimits };
     return { ...launched, summary: oneLineWorkSummary(launched) };
   }
   if (name === "status") return withCoordinator(paths.database, (c) => c.status());

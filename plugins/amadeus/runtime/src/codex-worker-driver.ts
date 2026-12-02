@@ -248,7 +248,8 @@ export class CodexWorkerDriver implements WorkerDriver {
           );
         }
       }
-      workerResult.patch = captureWorkerPatch(workspace, config.writableWorkspacePaths ?? [], this.paths.artifactRoot, workspaceId);
+      workerResult.patch = captureWorkerPatch(workspace, config.writableWorkspacePaths ?? [], this.paths.artifactRoot, workspaceId,
+        { taskText: objective });
       return workerResult;
     } finally {
       clearInterval(heartbeat);

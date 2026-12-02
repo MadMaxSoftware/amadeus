@@ -4,6 +4,7 @@ export type ModelRoute = {
   reasoningEffort?: string;
 };
 import type { ModelCatalog, ListedModel } from "./model-catalog.ts";
+import { classifyFailure, FAILURE_LABEL, type FailureClass } from "./failure-classes.ts";
 
 import { DEFAULT_TIER_MODELS, WORKER_PROVIDERS, isSubscriptionModelProvider, providerLabel, workerProvider,
   type CapabilityTierName, type SubscriptionModelProvider, type TierModels } from "./worker-providers.ts";
@@ -82,7 +83,9 @@ export type RoutePlanStep = {
   financialBasis: WorkRoute["financialBasis"];
   reason: string;
 };
-export type WorkRoutePlan = { schemaVersion: 1; primary: WorkRoute; steps: RoutePlanStep[] };
+export type WorkRoutePlan = { schemaVersion: 1; primary: WorkRoute; steps: RoutePlanStep[];
+  /** An escalated step lapses after itself: the next step starts again from the cheapest capable route. */
+  stepDown: { after: "this step"; reason: string } | null };
 
 /**
  * `inherit` is a UI/configuration sentinel, not a provider model name.  It
@@ -115,27 +118,79 @@ export function providerToAvoidAfterAuthorizedRetry(input: {
   return isRetryAvoidableProvider(input.provider) ? input.provider : null;
 }
 
-export function providersToAvoidForRetryChain(attemptsNewestFirst: Array<{
+/** One earlier attempt in a goal, newest first, as the router sees it. */
+export type RoutedAttempt = {
   jobStatus: string;
-  retryAuthorized: boolean;
+  /** The worker's structured decision, when the attempt finished with one. */
+  decisionStatus?: string | null;
+  retryAuthorized?: boolean;
   provider: unknown;
+  capabilityTier?: string | null;
   failureDetail?: unknown;
-}>): AvoidableProvider[] {
+  question?: string | null;
+  /** The class recorded when the attempt failed; classified from failureDetail when absent. */
+  failureClass?: FailureClass | null;
+};
+
+/** Consecutive workhorse-or-stronger steps allowed before routing must step back down. */
+export const MAX_CONSECUTIVE_STRONG_STEPS = 2;
+const STRONG_TIERS = new Set(["workhorse", "frontier"]);
+
+export type RetryRouting = {
+  latestFailureClass: FailureClass | null;
+  avoidProviders: AvoidableProvider[];
+  stepUp: { fromTier: string; failureClass: FailureClass } | null;
+  recentStrongSteps: number;
+  /** Why the next step goes up, sideways or back down. */
+  reason: string;
+  /** Spread into selectWorkRoute's input. */
+  routeInput: { avoidProviders: AvoidableProvider[]; stepUp: RetryRouting["stepUp"]; recentStrongSteps: number };
+};
+
+function attemptFailed(attempt: RoutedAttempt): boolean {
+  return attempt.jobStatus === "failed" || attempt.decisionStatus === "blocked";
+}
+
+/**
+ * What a goal's recent attempts mean for the next route. Only a model-quality
+ * failure on the newest attempt raises the tier, and only for the next step:
+ * once an escalated step passes, the next step starts from the cheapest route
+ * again. Outages and usage limits steer sideways to another provider; every
+ * other failure retries the same cheapest route.
+ */
+export function retryRouting(attemptsNewestFirst: RoutedAttempt[]): RetryRouting {
   const avoided = new Set<AvoidableProvider>();
-  let insideRetryChain = true;
+  const classOf = (attempt: RoutedAttempt): FailureClass => attempt.failureClass
+    ?? classifyFailure({ text: String(attempt.failureDetail ?? ""), decisionStatus: attempt.decisionStatus, question: attempt.question }).failureClass;
   for (const attempt of attemptsNewestFirst) {
-    const provider = isRetryAvoidableProvider(attempt.provider) ? attempt.provider : null;
-    const hardEnvironmentFailure = attempt.jobStatus === "failed"
-      && /\bisolation acceptance harness is unavailable\b/i.test(String(attempt.failureDetail ?? ""));
-    if (provider && hardEnvironmentFailure) avoided.add(provider);
-    if (insideRetryChain && attempt.jobStatus === "failed") {
-      const retriedProvider = providerToAvoidAfterAuthorizedRetry(attempt);
-      if (retriedProvider) avoided.add(retriedProvider);
-    } else {
-      insideRetryChain = false;
-    }
+    if (!attemptFailed(attempt)) break;
+    if (classOf(attempt) === "provider-outage-limit" && isRetryAvoidableProvider(attempt.provider)) avoided.add(attempt.provider);
   }
-  return [...avoided];
+  let recentStrongSteps = 0;
+  for (const attempt of attemptsNewestFirst) {
+    if (!STRONG_TIERS.has(String(attempt.capabilityTier ?? ""))) break;
+    recentStrongSteps += 1;
+  }
+  const latest = attemptsNewestFirst[0];
+  const latestFailureClass = latest && attemptFailed(latest) ? classOf(latest) : null;
+  const stepUp = latestFailureClass === "model-quality"
+    ? { fromTier: String(latest!.capabilityTier ?? "efficient"), failureClass: latestFailureClass } : null;
+  const reason = !latest ? "First step: start from the cheapest capable route."
+    : !latestFailureClass ? (STRONG_TIERS.has(String(latest.capabilityTier ?? ""))
+      ? `The previous ${latest.capabilityTier}-tier step passed; its escalation lapses and this step starts again from the cheapest capable route.`
+      : "The previous step passed; continue on the cheapest capable route.")
+    : stepUp ? `The previous step failed on model quality at the ${stepUp.fromTier} tier; raise one tier for this step only.`
+    : latestFailureClass === "provider-outage-limit" ? "The previous step hit a provider outage or usage limit; move sideways to another provider at the same tier."
+    : latestFailureClass === "task-ambiguity" ? "The previous step needs the owner's answer; a stronger model would not help, so stay on the cheapest route."
+    : `The previous step failed for a reason that is not the model's (${FAILURE_LABEL[latestFailureClass]}); retry the same cheapest route.`;
+  const avoidProviders = [...avoided];
+  return { latestFailureClass, avoidProviders, stepUp, recentStrongSteps, reason,
+    routeInput: { avoidProviders, stepUp, recentStrongSteps } };
+}
+
+/** Providers a goal's recent failures steer away from: only those that hit an outage or usage limit. */
+export function providersToAvoidForRetryChain(attemptsNewestFirst: RoutedAttempt[]): AvoidableProvider[] {
+  return retryRouting(attemptsNewestFirst).avoidProviders;
 }
 
 /**
@@ -232,6 +287,13 @@ export function selectWorkRoute(input: {
    * continuation is ordinary sandboxed model work. Defaults to false.
    */
   desktopAutomationAllowed?: boolean;
+  /**
+   * The previous step failed on model quality (see retryRouting): raise one
+   * tier above the failed step's tier, for this step only.
+   */
+  stepUp?: { fromTier: string; failureClass: FailureClass } | null;
+  /** Consecutive workhorse-or-stronger steps just before this one (see MAX_CONSECUTIVE_STRONG_STEPS). */
+  recentStrongSteps?: number;
 }): WorkRoute {
   const avoided = new Set<AvoidableProvider>([
     ...(input.avoidProvider ? [input.avoidProvider] : []),
@@ -277,7 +339,9 @@ export function selectWorkRoute(input: {
       ? (input.installedProviders ? input.installedProviders.includes(suggestedProvider as SubscriptionModelProvider)
         : suggestedProvider === "claude-subscription-signin" && input.claudeInstalled === true)
       : false);
-  if (input.suggested && suggestionAvailable) {
+  // A worker may ask for a different route for one step, but not to stay strong past the cap.
+  const strongCapReached = (input.recentStrongSteps ?? 0) >= MAX_CONSECUTIVE_STRONG_STEPS;
+  if (input.suggested && suggestionAvailable && !strongCapReached) {
     return modelRoute(input.suggested, "Worker requested a different route for this next step; retained within the approved task.", {
       taskClass: "explicit", capabilityTier: "explicit", capabilitySignals: ["worker-requested provider/model handoff"], localModelCandidate: false,
     });
@@ -357,25 +421,44 @@ export function selectWorkRoute(input: {
         capabilitySignals: ["diagnosed provider failure requires one alternate-provider replacement"], localModelCandidate: false,
       });
   }
+  // The owner's routine tier: quality-first never trades reasoning for cost.
+  const routineTier: CapabilityTierName = policy === "quality-first" ? "workhorse" : "efficient";
   if (avoided.has("local-openai-compatible") && modelFailed.length === 0 && order.length > 0) {
-    return tierRoute(policy === "quality-first" ? "frontier" : "workhorse", "high",
-      `The local model's attempt failed; escalate to ${providerLabel(order[0])} instead of repeating it.`,
-      fallback("diagnosed local-model failure escalates to a subscription provider"));
+    return tierRoute(routineTier, policy === "quality-first" ? "high" : "low",
+      `The local model was unavailable; move sideways to the ${routineTier} ${providerLabel(order[0])} tier instead of repeating it.`,
+      fallback("local-model outage moves sideways to a subscription provider"));
   }
   if (modelFailed.length > 0 && order.length > 0) {
-    return tierRoute("efficient", "low", `The previous diagnosed attempt failed; use ${providerLabel(order[0])} for the corrected replacement instead of repeating the same provider.`,
-      fallback("diagnosed provider failure requires one alternate-provider replacement"));
+    return tierRoute(routineTier, policy === "quality-first" ? "high" : "low", `The previous provider hit an outage or usage limit; move sideways to ${providerLabel(order[0])} at the same tier.`,
+      fallback("provider outage or limit moves sideways to another provider"));
   }
   if (modelFailed.length > 0) {
-    // Every provider failed once: retry on a stronger tier rather than dead-ending the goal.
-    const strongest = orderModelProviders({ available: installed,
+    // Every provider hit an outage or limit: none of that is about model ability, so wait on the cheapest tier, never climb.
+    const first = orderModelProviders({ available: installed,
       preferredProvider: input.preferredProvider ?? null, hostProvider: input.hostProvider ?? null })[0];
-    return tierRoute("workhorse", "medium",
-      `Every available provider failed in this corrected retry chain; resume with a stronger ${providerLabel(strongest)} route instead of dead-ending the approved goal.`,
-      fallback("all alternate subscription providers were exercised; a verified correction permits a distinct stronger retry"), strongest);
+    return tierRoute(routineTier, policy === "quality-first" ? "high" : "low",
+      `Every available provider hit an outage or usage limit; retry ${providerLabel(first)} on the same tier rather than a stronger one.`,
+      fallback("all providers were unavailable; outages never raise the tier"), first);
+  }
+  if (input.stepUp && order.length > 0) {
+    const from = input.stepUp.fromTier;
+    const target: CapabilityTierName = from === "workhorse" || from === "frontier" ? "frontier" : "workhorse";
+    return tierRoute(target, target === "frontier" ? "high" : "medium",
+      `The previous step failed on model-quality at the ${from} tier; raise to the ${target} tier for this step only, then step back down.`,
+      { taskClass: "provider-fallback", capabilitySignals: [`model-quality failure at the ${from} tier`], localModelCandidate: false });
+  }
+  /** The cheapest capable route for this step. */
+  const cheapest = (reason: string): WorkRoute => profile.taskClass !== "lightweight-reasoning" && input.cursorInstalled
+    ? modelRoute({ provider: "cursor-browser-login", model: "auto" }, reason, { capabilityTier: "cursor-auto" })
+    : tierRoute(routineTier, policy === "quality-first" ? "high" : "low", reason);
+  if (strongCapReached && policy !== "quality-first"
+    && (profile.taskClass === "frontier-reasoning" || profile.taskClass === "complex-reasoning")) {
+    return cheapest(`${input.recentStrongSteps} workhorse-or-stronger steps in a row reached the cap; step back down to the cheapest capable route.`);
   }
   if (profile.taskClass === "frontier-reasoning") {
-    return tierRoute("frontier", "high", "Exceptional complexity is explicit: use the top capability tier of the selected provider.");
+    return policy === "quality-first"
+      ? tierRoute("frontier", "high", "Quality first: exceptional complexity uses the top capability tier of the selected provider.")
+      : tierRoute("workhorse", "high", "Exceptional complexity is explicit: use the workhorse tier; the top tier is used only after a model-quality failure on the workhorse tier or an owner pin.");
   }
   if (policy === "quality-first") {
     // Never trade reasoning for cost: complex work gets the top tier, everything else the workhorse tier.
@@ -410,7 +493,9 @@ export function planWorkRoute(input: Parameters<typeof selectWorkRoute>[0]): Wor
   if (primary.provider !== "software") {
     steps.push(software("verify", "Run universal patch-integrity and explicitly declared project checks in isolation before applying changes"));
   }
-  return { schemaVersion: 1, primary, steps };
+  const escalated = (primary.capabilityTier === "workhorse" || primary.capabilityTier === "frontier") && primary.taskClass !== "explicit";
+  return { schemaVersion: 1, primary, steps, stepDown: escalated ? { after: "this step",
+    reason: `The ${primary.capabilityTier} tier covers this step's diagnosis, design or change plan; routine implementation and later steps return to the cheapest capable route, and ordinary software runs the checks.` } : null };
 }
 
 export function hasCompletedProviderResult(jsonl: string, provider: string): boolean {

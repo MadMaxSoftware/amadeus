@@ -40,6 +40,7 @@ import {
   setProviderQualification,
 } from "./provider-registry.mjs";
 import { qualifyProvider } from "./capability-qualification.mjs";
+import { detectHostVersions } from "./host-versions.mjs";
 import {
   isLocalModelPilotGateOpen,
   PILOT_GATE,
@@ -119,9 +120,19 @@ export async function runLifecycleStatus(input = {}) {
   // Normalize in memory only. Status must never write or initiate collection.
   const registry = migrateRegistry(loadRegistry(registryPath));
 
+  // Read-only: plugin.json / manifest.json version fields in each host's plugin folders.
+  let installedVersions;
+  try {
+    installedVersions = detectHostVersions({ hostRoots: input.hostRoots ?? null, runningVersion: currentVersion });
+  } catch (error) {
+    installedVersions = { newestVersion: null, hosts: [], behind: [],
+      summary: `Installed host versions could not be read: ${String(error?.message ?? error).split("\n")[0]}` };
+  }
+
   return {
     ok: true,
     currentVersion,
+    installedVersions,
     updates,
     providers: {
       discoveryConsent: hasDiscoveryConsent(loadDiscoveryJson(discoveryPaths.consentPath, defaultDiscoveryConsent())),
