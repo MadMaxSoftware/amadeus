@@ -3,7 +3,7 @@
 import { dependencyHealth } from "./dependency-health.mjs";
 import { deleteInventory, discoveryPreview, runDiscovery, viewInventory } from "./capability-discovery.mjs";
 import { configureRuntime, onboardingStatus, recordDiscoveryChoice, setupPackagedRuntime } from "./privacy-onboarding.mjs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -127,6 +127,106 @@ const PROGRESS_ONLY_KINDS = new Set(["worker_progress", "route_step_started", "r
 /** Progress-only checkpoints are collected for this long before a wait returns them. */
 const PROGRESS_BATCH_MS = 20_000;
 
+/** Compact results stay under this many characters (terminal results, which carry the completion audit, are exempt). */
+export const COMPACT_BUDGET = 2048;
+const COMPACT_POINTER = "Cut to fit a compact update; work_status with includeTechnical:true has the full record.";
+/** Per goal: the hashes of the large fields as last sent at each returned cursor (a few cursors are kept). */
+const SENT_AT_CURSOR = new Map();
+const valueHash = (value) => createHash("sha256").update(JSON.stringify(value ?? null)).digest("hex").slice(0, 12);
+
+/**
+ * Compact mode sends the goal text at most once: the caller has the task from
+ * delegate_work/start_work, so task and doneWhen are replaced by a hash, and what
+ * remains is sent only when it changed since the caller's cursor, without the
+ * task text inside it. Economics, usage and work allocation are left out unless
+ * they changed since that cursor.
+ */
+function withoutRepeats(result, goalId, afterCursor, taskText) {
+  const out = { ...result };
+  const previous = SENT_AT_CURSOR.get(goalId)?.get(afterCursor) ?? null;
+  const remainingText = out.remaining ?? out.whatRemains ?? out.liveProgress?.remaining ?? null;
+  if (out.task !== undefined || out.doneWhen !== undefined) out.goalTextHash = valueHash([taskText, out.doneWhen ?? null]);
+  delete out.task; delete out.doneWhen; delete out.whatRemains;
+  if (out.routing) { const { objective: _objective, ...routing } = out.routing; out.routing = routing; }
+  const liveProgress = out.liveProgress ? { ...out.liveProgress } : null;
+  if (liveProgress) delete liveProgress.remaining;
+  const hashes = { remaining: valueHash(remainingText), economics: valueHash(out.economics ?? null), usage: valueHash(out.usage ?? null),
+    workAllocation: valueHash(liveProgress?.workAllocation ?? null) };
+  const carriesRemaining = ["remaining", "whatRemains"].some((key) => key in result) || (result.liveProgress && "remaining" in result.liveProgress);
+  if (!carriesRemaining) { /* a compact delta never carried it: nothing to mark */ }
+  else if (remainingText === null || remainingText === undefined) out.remaining = null;
+  else if (taskText && String(remainingText).trim() === String(taskText).trim()) out.remaining = "same as task";
+  else if (previous && previous.remaining === hashes.remaining) out.remaining = "unchanged";
+  else {
+    // Only the new text: any copy of the goal text inside it is replaced by a marker.
+    out.remaining = taskText ? String(remainingText).split(String(taskText)).join("[task]") : String(remainingText);
+    if (previous) out.remainingChanged = true;
+  }
+  out.remainingHash = hashes.remaining;
+  for (const field of ["economics", "usage"]) if (out[field] !== undefined && previous && previous[field] === hashes[field]) delete out[field];
+  if (liveProgress?.workAllocation !== undefined && previous && previous.workAllocation === hashes.workAllocation) delete liveProgress.workAllocation;
+  if (liveProgress) out.liveProgress = liveProgress;
+  // Anywhere else the goal text is quoted (the completion audit, a summary), it becomes a marker.
+  if (taskText && taskText.trim().length >= 80) {
+    const marked = (node) => typeof node === "string" ? node.split(taskText).join("[task]")
+      : Array.isArray(node) ? node.map(marked)
+      : node && typeof node === "object" ? Object.fromEntries(Object.entries(node).map(([key, value]) => [key, marked(value)])) : node;
+    Object.assign(out, marked(out));
+  }
+  const returnedCursor = Number(out.progressCursor ?? afterCursor);
+  const sent = SENT_AT_CURSOR.get(goalId) ?? new Map();
+  sent.set(returnedCursor, hashes);
+  while (sent.size > 16) sent.delete(sent.keys().next().value);
+  SENT_AT_CURSOR.set(goalId, sent);
+  return out;
+}
+
+/** Keep a compact result under budget: cut the longest strings to their first line (and 160 characters) until it fits. */
+export function fitCompactBudget(result, budget = COMPACT_BUDGET) {
+  let out = structuredClone(result);
+  const size = () => JSON.stringify(out).length;
+  if (size() <= budget) return out;
+  out.moreDetail = COMPACT_POINTER;
+  const leaves = [];
+  const collect = (node, path) => {
+    if (typeof node === "string") leaves.push(path);
+    else if (node && typeof node === "object") for (const [key, value] of Object.entries(node)) collect(value, [...path, key]);
+  };
+  collect(out, []);
+  const read = (path) => path.reduce((node, key) => node?.[key], out);
+  const write = (path, value) => { path.slice(0, -1).reduce((node, key) => node[key], out)[path.at(-1)] = value; };
+  const cuttable = leaves.filter((path) => path[0] !== "moreDetail").sort((left, right) => String(read(right)).length - String(read(left)).length);
+  for (const path of cuttable) {
+    if (size() <= budget) break;
+    const value = String(read(path));
+    const firstLine = value.split(/\r?\n/)[0];
+    const cut = firstLine.length > 160 ? `${firstLine.slice(0, 159)}…` : firstLine;
+    if (cut.length < value.length) write(path, cut === value ? value : `${cut}${cut.endsWith("…") ? "" : " …"}`);
+  }
+  // Still over: leave out the optional blocks, largest first, and say which.
+  const optional = [["economics"], ["liveProgress", "workAllocation"], ["usage"], ["gitMilestone"], ["liveProgress"], ["routing"]];
+  const omitted = [];
+  for (const path of optional.sort((left, right) => JSON.stringify(read(right) ?? "").length - JSON.stringify(read(left) ?? "").length)) {
+    if (size() <= budget) break;
+    if (read(path) === undefined) continue;
+    delete path.slice(0, -1).reduce((node, key) => node?.[key], out)?.[path.at(-1)];
+    omitted.push(path.join("."));
+  }
+  if (omitted.length) out.omitted = omitted;
+  if (size() > budget && Array.isArray(out.progressEvents) && out.progressEvents.length > 3) {
+    out.progressEventsOmitted = out.progressEvents.length - 3;
+    out.progressEvents = out.progressEvents.slice(-3);
+  }
+  return out;
+}
+
+/** Everything a compact (default) wait returns goes through here. */
+function compactResult(result, goalId, afterCursor, taskText) {
+  const deduplicated = withoutRepeats(result, goalId, afterCursor, taskText);
+  const terminal = deduplicated.done === true || deduplicated.completionAudit !== undefined;
+  return terminal ? deduplicated : fitCompactBudget(deduplicated);
+}
+
 /** A small update for the host chat: what moved since the cursor, not the whole goal record. */
 function compactWorkUpdate(snapshot, cursor, events, message) {
   return {
@@ -217,8 +317,15 @@ function queuedView(result, queued) {
 }
 
 export async function waitForWorkUpdate(goalId, afterCursor, timeoutSeconds, paths, options = {}) {
-  // Full history, raw event rows and untrimmed error text only when asked for.
   const technical = options.includeTechnical === true || options.full === true;
+  const result = await waitForWorkUpdateView(goalId, afterCursor, timeoutSeconds, paths, technical);
+  if (technical) return result;
+  const taskText = withCoordinator(paths.database, (coordinator) => String(coordinator.getGoal(goalId).objective ?? ""));
+  return compactResult(result, goalId, afterCursor, taskText);
+}
+
+async function waitForWorkUpdateView(goalId, afterCursor, timeoutSeconds, paths, technical) {
+  // Full history, raw event rows and untrimmed error text only when asked for.
   const eventList = (events) => technical ? events : progressEventDelta(events);
   const started = Date.now();
   const deadline = started + timeoutSeconds * 1000;

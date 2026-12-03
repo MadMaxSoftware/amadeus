@@ -54,6 +54,41 @@ export function missingDataAudit(claims) {
     `Unverified: the worker reported ${claims.length} measure(s) as having no data. Check each before relying on this result.`, claims);
 }
 
+/**
+ * New source files whose only importers are test files: coverage rose, behaviour did not.
+ * A report, not a gate. Files in languages the scan does not follow are listed as not checked.
+ */
+export function testOnlyReachAudit(jobEvents) {
+  const notes = jobEvents.filter((event) => event.kind === "test_only_reach").map((event) => {
+    try { return JSON.parse(JSON.parse(String(event.detail)).detail); } catch { return null; }
+  }).filter(Boolean);
+  if (!notes.length) return null;
+  const byPath = new Map();
+  const claims = new Set();
+  for (const note of notes) {
+    for (const entry of note.reachedOnlyByTests ?? []) byPath.set(entry.path, { state: "tests-only", importers: entry.importers });
+    for (const entry of note.reached ?? []) byPath.set(entry.path, { state: "reached", importers: entry.importers });
+    for (const entry of note.notChecked ?? []) byPath.set(entry.path, { state: "not-checked", reason: entry.reason });
+    for (const claim of note.relatedClaims ?? []) claims.add(claim);
+  }
+  const entries = [...byPath.entries()];
+  const testsOnly = entries.filter(([, value]) => value.state === "tests-only");
+  const notChecked = entries.filter(([, value]) => value.state === "not-checked");
+  const evidence = {
+    reachedOnlyByTests: testsOnly.map(([path, value]) => ({ path, importers: value.importers })),
+    notChecked: notChecked.map(([path, value]) => ({ path, reason: value.reason })),
+    unverifiedClaims: testsOnly.length ? [...claims] : [],
+  };
+  const notCheckedText = notChecked.length ? ` Not checked: ${notChecked.map(([path]) => path).join(", ")} (language not scanned).` : "";
+  if (testsOnly.length) {
+    return auditCheck("test_only_reach", "partial", `${testsOnly.map(([path]) => `new code reached only by its own tests: ${path}`).join("; ")}. Claims about ${testsOnly.length === 1 ? "it" : "them"} are unverified.${notCheckedText}`, evidence);
+  }
+  if (notChecked.length && notChecked.length === entries.length) {
+    return auditCheck("test_only_reach", "not_exercised", `Not checked: ${notChecked.map(([path, value]) => `${path} (${value.reason.replace(/^not checked: /, "")})`).join("; ")}. Whether new code there is used by real code was not checked, so it is not a pass.`, evidence);
+  }
+  return auditCheck("test_only_reach", "pass", `Every new source file the scan follows is imported by non-test code.${notCheckedText}`, evidence);
+}
+
 export function gitMilestoneCheckStatus(result) {
   if (!result) return "not_exercised";
   if (result.status === "committed_and_pushed") return "pass";
@@ -171,6 +206,8 @@ export async function completionAudit(goalId, paths) {
   checks.push(completionGapCheck(snapshot.goalEvents));
   const namedChecks = namedChecksAudit(snapshot.jobs.flatMap((job) => job.events));
   if (namedChecks) checks.push(namedChecks);
+  const reach = testOnlyReachAudit(snapshot.jobs.flatMap((job) => job.events));
+  if (reach) checks.push(reach);
   const claims = snapshot.goalEvents.filter((event) => event.kind === "missing_data_claims").map((event) => {
     try { return JSON.parse(String(event.detail)).claims ?? []; } catch { return []; }
   }).at(-1);

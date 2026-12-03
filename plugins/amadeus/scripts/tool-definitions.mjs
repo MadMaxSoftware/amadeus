@@ -29,7 +29,7 @@ export function toolDefinitions() {
         goalId,
         afterCursor: { type: "integer", minimum: 0, description: "The progressCursor returned by start_work, work_status, or the previous wait." },
         timeoutSeconds: { type: "integer", minimum: 1, maximum: 45, default: 45 },
-        detail: { type: "string", enum: ["compact", "full"], default: "compact", description: "compact (default) returns only what changed while a worker is running; full always returns the whole goal record." },
+        detail: { type: "string", enum: ["compact", "full"], default: "compact", description: "compact (default) returns only what changed while a worker is running and never repeats the task text you already have: remaining is 'same as task', 'unchanged' or only its new text; economics, usage and workAllocation appear only when they changed since afterCursor; non-terminal results stay under about 2 KB, cutting long text to its first line. full always returns the whole goal record." },
         includeTechnical: { type: "boolean", default: false, description: "Return routing and step history, raw event rows and full error text. Off by default to keep updates small." },
       } },
       _meta: { "openai/toolInvocation/invoking": "Waiting for work to advance…", "openai/toolInvocation/invoked": "Progress checked." } },

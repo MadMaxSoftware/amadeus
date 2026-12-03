@@ -263,6 +263,9 @@ export class CursorWorkerDriver implements WorkerDriver {
         try {
           workerResult.goalDecision = parseCursorGoalDecision(result.stdout);
         } catch (error) {
+          // The receipt is rejected, but the workspace change is kept for the held-patch path.
+          try { workerResult.patch = captureWorkerPatch(workspace, config.writableWorkspacePaths ?? [], this.paths.artifactRoot, workspaceId,
+            { taskText: (this.paths.objectiveOverride?.trim() || context.objective) }); } catch { /* the receipt error is the one reported */ }
           throw new UntrustedWorkerReceiptError(
             `Cursor final goal receipt was invalid: ${error instanceof Error ? error.message : String(error)}`,
             workerResult,

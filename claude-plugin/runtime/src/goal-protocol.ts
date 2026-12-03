@@ -40,7 +40,24 @@ export type GoalDecision = {
   nextRoute?: { provider: SubscriptionModelProvider | "cursor-browser-login"; model: string; reasoningEffort?: string };
   /** Parser-added audit facts; never accepted as worker-supplied fields. */
   normalizations?: string[];
+  /** Unknown fields found inside nested receipt objects, kept as notes and never acted on. */
+  extraFields?: Record<string, unknown>;
 };
+
+/**
+ * The receipt shape, stated in the worker prompt. Nested objects list every field
+ * they accept; the decision parser checks each known field strictly and keeps any
+ * other nested field as a note only.
+ */
+export const RECEIPT_SCHEMA_TEXT = "Receipt schema (exact; every field is checked): status: one of continue, complete, needs_approval, blocked. summary: non-empty text. evidence: a list of at least one non-empty text entry. nextObjective, nextStreamObjective, remainingCriterion, question: text or null. recovery: null or {\"diagnosis\": text, \"nextObjective\": text, \"scope\": \"same-approved-scope\"}. hostHandoff: null or {\"action\": text}. nextRoute: null or {\"provider\": text, \"model\": text, \"reasoningEffort\": text or null}. These objects have no other fields, and the top level has no fields beyond those named here. Put any reason or explanation in summary or evidence, never as an extra field.";
+
+/** A nested receipt object: must be an object; fields outside `known` are kept as notes. */
+function nestedObject(value: unknown, label: string, known: string[], extras: Record<string, unknown>): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error(`${label} must be an object`);
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) if (!known.includes(key)) extras[`${label}.${key}`] = record[key];
+  return record;
+}
 
 function recoverSingleJsonObject(text: string): string | null {
   if (!text.startsWith("{")) return null;
@@ -162,37 +179,37 @@ export function parseGoalDecision(raw: string): GoalDecision {
   // sometimes retain it when choosing another status from the shared schema.
   // Discard that harmless surplus; controlling conflicts stay fail-closed.
   const normalizations: string[] = [];
+  const extraFields: Record<string, unknown> = {};
   if (status !== "continue" && remainingCriterion !== null) normalizations.push("discarded_inapplicable_remainingCriterion");
   if (status !== "needs_approval" && question !== null) throw new Error("question is allowed only for needs_approval");
   let recovery: GoalDecision["recovery"];
   if (record.recovery !== undefined && record.recovery !== null) {
-    if (status !== "blocked" || typeof record.recovery !== "object" || Array.isArray(record.recovery)) throw new Error("recovery is allowed only for a technical blocked result");
-    const value = record.recovery as Record<string, unknown>;
+    if (status !== "blocked") throw new Error("recovery is allowed only for a technical blocked result");
+    const value = nestedObject(record.recovery, "recovery", ["diagnosis", "nextObjective", "scope"], extraFields);
     const normalizedScope = normalizeRecoveryScope(value.scope);
-    if (Object.keys(value).some(key => !["diagnosis", "nextObjective", "scope"].includes(key))) throw new Error("Recovery must stay in the same approved scope");
     if (normalizedScope.descriptive) normalizations.push("canonicalized_descriptive_recovery_scope");
     recovery = { diagnosis: requiredText(value.diagnosis, "recovery.diagnosis"), nextObjective: requiredText(value.nextObjective, "recovery.nextObjective"), scope: "same-approved-scope" };
   }
   let hostHandoff: GoalDecision["hostHandoff"];
   if (record.hostHandoff !== undefined && record.hostHandoff !== null) {
-    if (status !== "blocked" || typeof record.hostHandoff !== "object" || Array.isArray(record.hostHandoff)) throw new Error("hostHandoff is allowed only for a blocked result");
-    const value = record.hostHandoff as Record<string, unknown>;
-    if (Object.keys(value).some(key => key !== "action")) throw new Error("hostHandoff has unsupported fields");
+    if (status !== "blocked") throw new Error("hostHandoff is allowed only for a blocked result");
+    const value = nestedObject(record.hostHandoff, "hostHandoff", ["action"], extraFields);
     if (recovery) throw new Error("hostHandoff and recovery cannot both be set");
     hostHandoff = { action: requiredText(value.action, "hostHandoff.action") };
   }
   let nextRoute: GoalDecision["nextRoute"];
   if (record.nextRoute !== undefined && record.nextRoute !== null) {
-    const route = record.nextRoute as Record<string, unknown>;
-    if (!route || !(route.provider === "cursor-browser-login" || isSubscriptionModelProvider(route.provider))) {
+    const route = nestedObject(record.nextRoute, "nextRoute", ["provider", "model", "reasoningEffort"], extraFields);
+    if (!(route.provider === "cursor-browser-login" || isSubscriptionModelProvider(route.provider))) {
       throw new Error("nextRoute must use an existing subscription provider");
     }
     nextRoute = { provider: route.provider as NonNullable<GoalDecision["nextRoute"]>["provider"], model: requiredText(route.model, "nextRoute.model"),
       ...(route.reasoningEffort ? { reasoningEffort: requiredText(route.reasoningEffort, "nextRoute.reasoningEffort") } : {}) };
   }
+  for (const path of Object.keys(extraFields)) normalizations.push(`kept_unknown_field_as_note:${path}`);
   return { status, summary: requiredText(record.summary, "summary"), evidence, nextObjective, nextStreamObjective, question,
     ...(status === "continue" && remainingCriterion ? { remainingCriterion } : {}), ...(recovery ? { recovery } : {}), ...(hostHandoff ? { hostHandoff } : {}), ...(nextRoute ? { nextRoute } : {}),
-    ...(normalizations.length ? { normalizations } : {}) };
+    ...(normalizations.length ? { normalizations } : {}), ...(Object.keys(extraFields).length ? { extraFields } : {}) };
 }
 
 export function formatGoalIterationObjective(input: {
@@ -225,6 +242,7 @@ export function formatGoalIterationObjective(input: {
     ...(input.continuousDevelopment ? ["If the next remaining work is an already-authorized ordinary-software or browser operation assigned to the origin host, return blocked with hostHandoff={\"action\":\"the exact host-side operation to perform\"}, nextObjective=null, nextStreamObjective=null, question=null and recovery=null, and list the supporting artifacts in evidence. This ends only the isolated worker, not the authorized project stream: the origin coordinator must record the verified terminal worker result, execute the covered host operations, record authoritative evidence and continue. Do not enqueue another model iteration to prepare or repeat the same host handoff. Do not copy host credentials or perform an operation explicitly reserved to the origin while it is executing there. A connected native provider tool receipt corroborated by authoritative service/database evidence can meet a roadmap criterion; do not invent a mandatory token-extraction script artifact when the approved roadmap permits that native route."] : []),
     "Your final response must be exactly one JSON object with no surrounding prose. The recovery field is valid only when status=blocked for a technical same-scope repair; it MUST be null when status=continue, complete, or needs_approval. A continue decision already carries its next bounded work in nextObjective and must never duplicate that work in recovery:",
     "Use ordinary software for deterministic work (searches, tests, builds, transformations) inside this same iteration instead of spending another model turn merely to run a check. A continue decision is valid only when a specific success criterion is still unmet: copy that exact evidence gap into remainingCriterion and make nextObjective the coherent implementation-and-verification milestone that closes it. Never return a vague 'review the next relationship' continuation. Included subscription allowance has no coordinator spending ceiling. Use an inexpensive suitable model first; when the next step needs another available subscription model/provider, add nextRoute: {provider: codex-chatgpt-signin, cursor-browser-login, or claude-subscription-signin, model: available model name, reasoningEffort: supported effort}. Do not change providers on a route the owner pinned. Never invent model availability or mark unfinished work complete.",
+    RECEIPT_SCHEMA_TEXT,
     '{"status":"continue|complete|needs_approval|blocked","summary":"what was established","evidence":["specific check or artifact"],"nextObjective":"required only for continue","nextStreamObjective":"only for status complete with another roadmap milestone; otherwise null","remainingCriterion":"exact unmet success-criterion evidence gap; required only for continue","question":"required only for needs_approval","recovery":null,"hostHandoff":null,"nextRoute":null}',
   ].join("\n\n");
 }

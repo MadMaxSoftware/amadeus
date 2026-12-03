@@ -242,6 +242,9 @@ export class CodexWorkerDriver implements WorkerDriver {
       if (context.goalId) {
         try { workerResult.goalDecision = parseGoalDecision(outcome); }
         catch (error) {
+          // The receipt is rejected, but the workspace change is kept for the held-patch path.
+          try { workerResult.patch = captureWorkerPatch(workspace, config.writableWorkspacePaths ?? [], this.paths.artifactRoot, workspaceId,
+            { taskText: objective }); } catch { /* the receipt error is the one reported */ }
           throw new UntrustedWorkerReceiptError(
             error instanceof Error ? error.message : String(error),
             workerResult,

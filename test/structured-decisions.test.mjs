@@ -45,8 +45,11 @@ test('the decision parser accepts hostHandoff only on a blocked decision without
     hostHandoff: { action: 'Run it' } })), /hostHandoff is allowed only for a blocked result/);
   assert.throws(() => parseGoalDecision(JSON.stringify({ ...base, status: 'blocked', nextObjective: null,
     recovery: { diagnosis: 'd', nextObjective: 'n', scope: 'same-approved-scope' }, hostHandoff: { action: 'Run it' } })), /cannot both be set/);
-  assert.throws(() => parseGoalDecision(JSON.stringify({ ...base, status: 'blocked', nextObjective: null, recovery: null,
-    hostHandoff: { action: 'Run it', scope: 'wider' } })), /unsupported fields/);
+  // An unknown nested field is kept as a note and never acted on; only the action is handed off.
+  const widened = parseGoalDecision(JSON.stringify({ ...base, status: 'blocked', nextObjective: null, recovery: null,
+    hostHandoff: { action: 'Run it', scope: 'wider' } }));
+  assert.deepEqual(widened.hostHandoff, { action: 'Run it' });
+  assert.deepEqual(widened.extraFields, { 'hostHandoff.scope': 'wider' });
   assert.throws(() => parseGoalDecision(JSON.stringify({ ...base, status: 'blocked', nextObjective: null, recovery: null,
     hostHandoff: { action: '  ' } })), /hostHandoff.action must be non-empty text/);
 });

@@ -4,7 +4,8 @@ import { Coordinator } from "./coordinator.ts";
 import { nearMissLimit, pathsOutsideLimits } from "./goal-path-limits.ts";
 import { extractNamedChecks, type NamedCheck } from "./named-checks.ts";
 import type { CodexUsage } from "./usage-accounting.ts";
-import type { GoalDecision } from "./goal-protocol.ts";
+import { extractLeadingJsonObject, type GoalDecision } from "./goal-protocol.ts";
+import { checkTestOnlyReach, newPathsFromPatch, relatedClaims } from "./test-only-reach.ts";
 import { listDirtyPaths, type MilestoneGitResult } from "./milestone-git.ts";
 import { hasPostDriftHousekeepingEvidence, requiresPostDriftHousekeeping } from "./post-drift-housekeeping.ts";
 
@@ -214,6 +215,85 @@ export class Orchestrator {
     this.options = options;
   }
 
+  /**
+   * Report check, never a gate: new source files whose only importers are test
+   * files are recorded for the completion audit, with the claims that name them.
+   */
+  private recordTestOnlyReach(jobId: string, result: WorkerResult, claims?: { summary?: string | null; evidence?: string[] | null }): void {
+    if (!result.patch || !result.workspacePath) return;
+    try {
+      const added = newPathsFromPatch(readFileSync(String(result.patch.path), "utf8"));
+      if (!added.length) return;
+      const reach = checkTestOnlyReach(result.workspacePath, added);
+      if (!reach.reached.length && !reach.reachedOnlyByTests.length && !reach.notChecked.length) return;
+      this.coordinator.recordAuditNote(jobId, "test_only_reach", JSON.stringify({ schemaVersion: 1, ...reach,
+        relatedClaims: claims ? relatedClaims(claims, reach.reachedOnlyByTests.map((entry) => entry.path)) : [] }));
+    } catch {
+      // A report check that cannot run must not change the job's outcome.
+    }
+  }
+
+  /** What a rejected receipt said, read leniently, for showing as unverified. */
+  private static workerClaims(raw: string): Record<string, unknown> {
+    let text = String(raw ?? "").trim();
+    const fenced = text.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+    if (fenced) text = fenced[1].trim();
+    let parsed: unknown = null;
+    try { parsed = JSON.parse(text); } catch {
+      const leading = extractLeadingJsonObject(text);
+      try { parsed = leading ? JSON.parse(leading.json) : null; } catch { parsed = null; }
+    }
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const record = parsed as Record<string, unknown>;
+      return { ...(typeof record.status === "string" ? { status: record.status } : {}),
+        ...(typeof record.summary === "string" ? { summary: record.summary } : {}),
+        ...(Array.isArray(record.evidence) ? { evidence: record.evidence.filter((item) => typeof item === "string") } : {}) };
+    }
+    return text ? { text: text.slice(0, 500) } : {};
+  }
+
+  /**
+   * After a rejected receipt: verify the workspace change the worker left, and when it
+   * passes, hold it for the owner's approval instead of ending at uncertain. Returns
+   * false when there is nothing to hold, no verifier, or the change fails verification.
+   */
+  private async holdRejectedReceipt(jobId: string, attempt: number, claimed: Record<string, unknown>, error: UntrustedWorkerReceiptError,
+    signal: AbortSignal, heartbeat: () => void): Promise<boolean> {
+    const partial = error.partialResult;
+    if (!claimed.goal_id || !partial.patch || !partial.workspacePath || !this.options.verifier || this.options.patchPolicy === "capture-only") return false;
+    this.coordinator.recordAuditNote(jobId, "route_step_started", JSON.stringify({
+      schemaVersion: 1, step: "verify", provider: "software", model: null, financialBasis: "no-model",
+      reason: "Verify the workspace change a worker left behind a rejected receipt, before holding it for approval.",
+    }));
+    let receipt: Awaited<ReturnType<VerificationDriver["verify"]>>;
+    try {
+      receipt = await this.options.verifier.verify(partial, {
+      jobId, attempt, objective: String(claimed.objective), reservedCredits: Number(claimed.reserved_credit_micros) / 1_000_000,
+      goalId: String(claimed.goal_id), goalIteration: claimed.goal_iteration === null || claimed.goal_iteration === undefined ? null : Number(claimed.goal_iteration),
+      signal, heartbeat,
+      });
+    } catch (verifyError) {
+      this.coordinator.recordAuditNote(jobId, "route_step_completed", JSON.stringify({ schemaVersion: 1, step: "verify", provider: "software",
+        model: null, financialBasis: "no-model", passed: false, summary: verifyError instanceof Error ? verifyError.message : String(verifyError) }));
+      return false;
+    }
+    this.coordinator.recordAuditNote(jobId, "route_step_completed", JSON.stringify({
+      schemaVersion: 1, step: "verify", provider: "software", model: null, financialBasis: "no-model", passed: receipt.passed,
+      projectTestsRan: receipt.projectTestsRan ?? null, summary: receipt.summary, evidence: receipt.evidence, checks: receipt.checks,
+    }));
+    if (!receipt.passed) return false;
+    const patch = receipt.patch ?? partial.patch;
+    const workerClaims = Orchestrator.workerClaims(partial.outcome);
+    this.recordTestOnlyReach(jobId, { ...partial, patch }, {
+      summary: typeof workerClaims.summary === "string" ? workerClaims.summary : null,
+      evidence: Array.isArray(workerClaims.evidence) ? workerClaims.evidence as string[] : null });
+    const files = patch.changedPaths?.length ? ` (${patch.changedPaths.slice(0, 5).join(", ")}${patch.changedPaths.length > 5 ? `, and ${patch.changedPaths.length - 5} more` : ""})` : "";
+    const question = `The worker's final receipt was rejected (${error.message.split(/\r?\n/)[0].slice(0, 200)}), but its workspace change${files} passed verification and is held. Its claims are unverified. Call apply_held_patch to apply it; the goal then continues to check those claims.`;
+    this.coordinator.holdInvalidReceipt(jobId, { receiptError: error.message, resultArtifactPath: partial.resultArtifactPath,
+      patch: { ...patch, sha256: patch.sha256.toUpperCase() }, workerClaims, question });
+    return true;
+  }
+
   /** Sign-in must never inherit a previously resumed state. */
   initializeAfterSignIn(): void {
     this.coordinator.pause();
@@ -325,6 +405,9 @@ export class Orchestrator {
         this.coordinator.recordAuditNote(jobId, "goal_decision_normalized", JSON.stringify({
           schemaVersion: 1,
           normalizations: result.goalDecision.normalizations,
+          // Unknown nested receipt fields: kept as notes, never acted on.
+          ...(result.goalDecision.extraFields ? { extraFields: result.goalDecision.extraFields,
+            warning: `The receipt carried fields outside the schema (${Object.keys(result.goalDecision.extraFields).join(", ")}); they were kept as notes and not acted on.` } : {}),
           status: result.goalDecision.status,
           resultArtifactPath: result.resultArtifactPath ?? null,
         }));
@@ -494,6 +577,7 @@ export class Orchestrator {
             return this.coordinator.getJob(jobId);
           }
         }
+        if (claimed.goal_id && !heldApproval) this.recordTestOnlyReach(jobId, result, result.goalDecision);
         // Verified work that reaches outside the stated limits is a scope mismatch, not a
         // model failure: keep the patch, run no model again, and ask the owner once.
         if (claimed.goal_id && !heldApproval) {
@@ -630,11 +714,20 @@ export class Orchestrator {
             ...partial.providerUsage,
           });
         }
-        this.coordinator.uncertain(
-          jobId,
-          `Worker completed with an untrusted final receipt: ${error.message}`,
-          partial.resultArtifactPath,
-        );
+        let held = false;
+        try {
+          held = await this.holdRejectedReceipt(jobId, attempt, claimed, error, controller.signal,
+            () => { this.coordinator.heartbeat(jobId, workerName, leaseSeconds); });
+        } catch {
+          held = false;
+        }
+        if (!held) {
+          this.coordinator.uncertain(
+            jobId,
+            `Worker completed with an untrusted final receipt: ${error.message}`,
+            partial.resultArtifactPath,
+          );
+        }
       } else {
         this.coordinator.uncertain(jobId, `Worker process ended without a trustworthy receipt: ${error instanceof Error ? error.message : String(error)}`);
       }

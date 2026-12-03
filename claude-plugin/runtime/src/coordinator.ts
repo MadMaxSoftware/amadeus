@@ -750,6 +750,43 @@ ${failureHeadline(job.outcome)}`;
     });
   }
 
+  /**
+   * The worker's final receipt was rejected, but its workspace change passed
+   * verification. Keep that change for the owner to approve, with the worker's
+   * claims shown as unverified, instead of ending the job as uncertain.
+   */
+  holdInvalidReceipt(jobId: string, input: { receiptError: string; resultArtifactPath?: string; patch: Record<string, unknown>;
+    workerClaims: Record<string, unknown>; question: string }): Record<string, unknown> {
+    const claimed = typeof input.workerClaims.summary === "string" ? input.workerClaims.summary : null;
+    const claimEvidence = Array.isArray(input.workerClaims.evidence) ? input.workerClaims.evidence.map(String) : [];
+    const detail = "Verified workspace change held for approval: the worker's final receipt was rejected, so its claims are unverified.";
+    // Applied after approval: the goal continues so a worker checks the claims against the project.
+    const decision: GoalDecision = {
+      status: "continue",
+      summary: "Applied the verified workspace change from a step whose final receipt was rejected; the worker's claims are unverified.",
+      evidence: [`Receipt rejected: ${input.receiptError}`, ...(claimed ? [`Unverified worker claim: ${claimed}`] : []),
+        ...claimEvidence.map((line) => `Unverified worker claim: ${line}`)],
+      nextObjective: `The previous step's change is applied, but its final receipt was rejected, so none of its claims are verified${claimed ? ` (it said: ${claimed})` : ""}. Check every success criterion against the project as it is now, finish what remains, run the checks, and report.`,
+      remainingCriterion: "Every success criterion, checked against the applied change",
+      question: null,
+    };
+    this.recordAuditNote(jobId, "receipt_invalid_held", JSON.stringify({ schemaVersion: 1, outcome: decision.summary, decision,
+      patch: input.patch, receiptError: input.receiptError, workerClaims: { ...input.workerClaims, verified: false },
+      verified: true, authoritativeWorkspaceModified: false }));
+    this.event(jobId, "failure_classified", { detail: JSON.stringify({ schemaVersion: 1, failureClass: "invalid-receipt",
+      label: "final receipt did not match the schema", route: "ask-owner", matched: input.receiptError.slice(0, 200), headline: detail }) });
+    return this.finishGoalIteration(jobId, detail, input.resultArtifactPath, {
+      status: "needs_approval", summary: detail, evidence: [`Receipt rejected: ${input.receiptError}`],
+      nextObjective: null, question: input.question,
+    });
+  }
+
+  /** The newest held-patch note on a job: a scope hold or a rejected-receipt hold. */
+  private heldPatchNote(jobId: string): Record<string, any> | null {
+    const note = this.events(jobId).filter((event) => event.kind === "scope_mismatch_held" || event.kind === "receipt_invalid_held").at(-1);
+    return note ? JSON.parse(JSON.parse(String(note.detail)).detail) : null;
+  }
+
   /** The newest scope hold for this goal that has not been approved yet. */
   private pendingScopeHold(goalId: string): { jobId: string; held: Record<string, any> } | null {
     const events = this.goalEvents(goalId);
@@ -759,9 +796,8 @@ ${failureHeadline(job.outcome)}`;
     if (!latest) return null;
     const jobId = String(JSON.parse(String(latest.detail)).jobId);
     if (approved.has(jobId)) return null;
-    const note = this.events(jobId).filter((event) => event.kind === "scope_mismatch_held").at(-1);
-    if (!note) return null;
-    return { jobId, held: JSON.parse(JSON.parse(String(note.detail)).detail) };
+    const held = this.heldPatchNote(jobId);
+    return held ? { jobId, held } : null;
   }
 
   /** Apply the held, already-verified patch, optionally widening the limits to its paths. No model runs. */
@@ -771,7 +807,7 @@ ${failureHeadline(job.outcome)}`;
     if (!pending) throw new Error("No held patch is waiting for approval on this goal");
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      if (options.widenLimits) this.goalEvent(goalId, "path_limits_widened", { heldJobId: pending.jobId, paths: pending.held.outsideLimits });
+      if (options.widenLimits && pending.held.outsideLimits?.length) this.goalEvent(goalId, "path_limits_widened", { heldJobId: pending.jobId, paths: pending.held.outsideLimits });
       this.db.prepare("UPDATE goals SET status='active', question=NULL, goal_revision=goal_revision+1, updated_at=? WHERE id=?").run(this.now(), goalId);
       const job = this.enqueueGoalIterationLocked(goalId, `Apply the held, already-verified patch from job ${pending.jobId} without a model run.`);
       this.goalEvent(goalId, "held_patch_approved", { heldJobId: pending.jobId, applyJobId: job ? String(job.id) : null,
@@ -788,9 +824,8 @@ ${failureHeadline(job.outcome)}`;
     const approval = this.goalEvents(String(job.goal_id)).filter((event) => event.kind === "held_patch_approved")
       .map((event) => JSON.parse(String(event.detail))).find((detail) => detail.applyJobId === jobId);
     if (!approval) return null;
-    const note = this.events(String(approval.heldJobId)).filter((event) => event.kind === "scope_mismatch_held").at(-1);
-    if (!note) return null;
-    const held = JSON.parse(JSON.parse(String(note.detail)).detail);
+    const held = this.heldPatchNote(String(approval.heldJobId));
+    if (!held) return null;
     return { heldJobId: String(approval.heldJobId), outcome: String(held.outcome), decision: held.decision, patch: held.patch };
   }
 

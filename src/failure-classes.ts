@@ -12,6 +12,8 @@
  * - task-ambiguity: the goal needs the owner's answer; no stronger model helps.
  * - scope-mismatch: verified work touched files outside the stated limits; the
  *   patch is kept for the owner to approve, and no model runs again.
+ * - invalid-receipt: the worker's final receipt did not match the schema; its
+ *   verified workspace change is held for the owner, and no model runs again.
  * - unclassified: nothing recognisable; treated as a possible model failure for
  *   the owner-question pause, but never a reason to escalate.
  *
@@ -21,7 +23,7 @@
 import { detectUsageLimit } from "./provider-limits.ts";
 
 export type FailureClass = "coordinator-defect" | "environment-config" | "auth-sign-in" | "sandbox-isolation"
-  | "provider-outage-limit" | "model-quality" | "task-ambiguity" | "scope-mismatch" | "unclassified";
+  | "provider-outage-limit" | "model-quality" | "task-ambiguity" | "scope-mismatch" | "invalid-receipt" | "unclassified";
 
 export type FailureRoute = "retry-cheapest" | "sideways" | "step-up" | "ask-owner";
 
@@ -34,6 +36,7 @@ export const FAILURE_ROUTE: Record<FailureClass, FailureRoute> = {
   "model-quality": "step-up",
   "task-ambiguity": "ask-owner",
   "scope-mismatch": "ask-owner",
+  "invalid-receipt": "ask-owner",
   "unclassified": "retry-cheapest",
 };
 
@@ -46,6 +49,7 @@ export const FAILURE_LABEL: Record<FailureClass, string> = {
   "model-quality": "model work quality",
   "task-ambiguity": "unclear task",
   "scope-mismatch": "changed files outside the stated limits",
+  "invalid-receipt": "final receipt did not match the schema",
   "unclassified": "unrecognised failure",
 };
 
