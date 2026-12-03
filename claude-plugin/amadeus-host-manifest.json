@@ -1,10 +1,10 @@
 {
   "schema": 1,
   "host": "claude-code-cli",
-  "version": "0.4.9",
+  "version": "0.4.10",
   "status": "candidate-unverified",
   "assets": {
-    ".claude-plugin/plugin.json": "a69296918b7d25a48b8b94d21600898ecf5a6b52255f6f8da9ea5bbbef782edd",
+    ".claude-plugin/plugin.json": "4f055f54ff2f7957d6fa1b0592c7744ca04d5ab43de4ca2a493b9ff4d01adeb9",
     ".mcp.json": "8432d0935a610e9c2ea3e819c9b377fd62451ceba61ba93c4bee4cbd4666b8de",
     "config.example.json": "f554a47c2d2cf1019a1b96efe878180bdc9ddd0e24da7290103236a6b94cae8c",
     "hooks/hooks.json": "93ccb6a37939dd80f3844cc5d896d09132bcb5ba03bbf384635cfae6d9207343",
@@ -14,8 +14,8 @@
     "runtime/config-templates/cursor-worker-config.json": "d63d5aa265579574d78aa9caaa0093f3ea25744f4c44801562dde86c9e5d3d0b",
     "runtime/config-templates/operations-review.json": "56992189a707c366b50f4ed7432e0b70bc8ba84f0f0ccd39b99424825975c697",
     "runtime/config-templates/worker-config.json": "94ec883faea6b9f9a980b4926b4d68c1469d84da4cf3396bfc7daab7b984027a",
-    "runtime/manifest.json": "9862a833f9ded169a0acaab5f28053e8a1dce7408811f023b63da50c726d1b3b",
-    "runtime/package.json": "b55ff559cdc7f85ce7973b0511c242a1002a52756a972b7a01106b1b5e47563f",
+    "runtime/manifest.json": "6e4eea7081463b77ad715a8e492860b13bb8161ad29c5e521f2efa2ee2c3e801",
+    "runtime/package.json": "59c7f34bd59eab5deccbf4e0f0269291533e6ea0b7b9c15a530fc4a529e63665",
     "runtime/src/backup-policy.ts": "93f0b100de7cd2019dff9d84170490f537351cc3460bcf7f2c16503cba248a36",
     "runtime/src/claude-adapter.ts": "7b02cb270dd543738ac39e20d537dbb7b84510924504b218a346d0037eaebcde",
     "runtime/src/claude-path-verifier-shim.cjs": "70b6f5dcc7b2a3e32d40c529cc9dcae7bdb6c3cf1009eb0c715043e8e37ab771",

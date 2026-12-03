@@ -1,7 +1,7 @@
 {
-  "version": "0.4.9",
+  "version": "0.4.10",
   "assets": {
-    ".codex-plugin/plugin.json": "b36bc5e4397ec2a7ac29384c173d8061562934ef08591d94769e7271c1622d93",
+    ".codex-plugin/plugin.json": "5cc863901b36af2417e0b5eca8d2cbb09e113e0368ff9793bbb32ce6341d3dd1",
     ".mcp.json": "a28b723de6349861cc097784d884b440ad31ba5959aa87ccf53adce42a9e6fb0",
     "config.example.json": "f554a47c2d2cf1019a1b96efe878180bdc9ddd0e24da7290103236a6b94cae8c",
     "hooks/hooks.json": "408e4aacf239ad720d0711fe9354bd7b7760b0aa0b7ce32e22e39bd61721d1e7",

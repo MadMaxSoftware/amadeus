@@ -194,20 +194,19 @@ Claude Code upgrade command.
 
 ## Current release
 
-Version **0.4.9** checks a goal's own success commands before accepting
-"complete":
-- commands the goal names in doneWhen or the task (`pytest -q` passes,
-  `python tools/check.py` prints OK, a build refuses naming a reason) are run
-  in the isolated workspace and compared with what the goal says;
-- `delegate_work` lists those commands, and any it will not run with the
-  reason, before work starts; only the project's own tools are ever run;
-- a named check that fails or cannot run keeps the goal open with a recovery
-  that quotes the command and its first error line;
-- a worker's "no data" claims about required measures are listed as
-  unverified in the completion audit.
+Version **0.4.10** keeps finished work and makes updates smaller:
+- an unknown field inside a nested receipt object is kept as a note, not a
+  reason to reject the receipt; known fields are still checked strictly;
+- when a receipt really is invalid, the worker's verified workspace change is
+  held for `apply_held_patch` with its claims marked unverified, instead of
+  ending as "uncertain";
+- the completion audit names new code that only its own tests import, and
+  says "not checked" for languages it cannot scan;
+- compact `wait_for_work_update` results never repeat the task text and stay
+  under about 2 KB.
 
-Full notes: [docs/RELEASE_NOTES_0.4.9.md](docs/RELEASE_NOTES_0.4.9.md).
-Previous release: [docs/RELEASE_NOTES_0.4.8.md](docs/RELEASE_NOTES_0.4.8.md).
+Full notes: [docs/RELEASE_NOTES_0.4.10.md](docs/RELEASE_NOTES_0.4.10.md).
+Previous release: [docs/RELEASE_NOTES_0.4.9.md](docs/RELEASE_NOTES_0.4.9.md).
 
 ## License
 
